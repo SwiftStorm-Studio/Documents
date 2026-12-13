@@ -1,11 +1,13 @@
 ---
 title: AkkaraDB
-description: Native high-level の AkkaraDB インスタンスを開き、所有する方法。
+description: C++ から AkkaraDB を開き、起動モードとエンジンの寿命を管理する方法。
 ---
 
-`akkaradb::AkkaraDB` は高レベル API の owner オブジェクトです。`engine::AkkEngine` を開き、高レベルの起動モードをエンジンオプションに変換し、型付きテーブルとスキーマ登録を提供します。
+`akkaradb::AkkaraDB` を開くと、型付きテーブルを作ったり、スキーマにテーブルを登録したりできます。このオブジェクトが `engine::AkkEngine` を所有し、起動モードをエンジン設定に展開します。
 
 ## open
+
+組み込みで使うなら、`open(path, mode)` にデータを置くディレクトリと起動モードを指定します。
 
 ```cpp
 #include "akkaradb/AkkaraDB.hpp"
@@ -13,7 +15,7 @@ description: Native high-level の AkkaraDB インスタンスを開き、所有
 auto db = akkaradb::AkkaraDB::open("data/app", akkaradb::StartupMode::NORMAL);
 ```
 
-単純な組み込みデータベースでは `open(path, mode)` を使います。保存コンポーネントや API サーバー設定を明示的に制御したい場合は `open(AkkaraDB::Options)` を使います。
+保存機能や API サーバーの設定を指定する場合は、`open(AkkaraDB::Options)` に設定を渡します。次の例では `DURABLE` を選び、VersionLog と Blob のしきい値も明示しています。
 
 ```cpp
 akkaradb::AkkaraDB::Options options;
@@ -27,42 +29,42 @@ auto db = akkaradb::AkkaraDB::open(std::move(options));
 
 ## StartupMode
 
-| Mode | エンジンの挙動 |
+| 起動モード | 選ぶと適用される設定 |
 |---|---|
-| `ULTRA_FAST` | WAL、SST、Blob、Manifest、VersionLog を無効化し、close 時の強制 flush / sync も無効にし、大きい MemTable しきい値を使います。 |
-| `FAST` | WAL は非同期 sync、VersionLog は無効、SST read promotion は有効、MemTable しきい値は大きめです。 |
-| `NORMAL` | 通常のコンポーネント構成と非同期 WAL 同期を使います。VersionLog はオプトインです。 |
-| `DURABLE` | sync WAL を使い、VersionLog を有効にします。 |
+| `ULTRA_FAST` | WAL、SST、Blob、Manifest、VersionLog を無効にします。終了時の強制フラッシュと同期も行わず、MemTable のしきい値を大きく取ります。 |
+| `FAST` | WAL は非同期で同期します。VersionLog は無効です。SST から読んだ値の昇格を有効にし、MemTable のしきい値を大きめにします。 |
+| `NORMAL` | 標準のコンポーネント構成で開き、WAL は非同期で同期します。VersionLog は必要に応じて有効にします。 |
+| `DURABLE` | WAL を同期モードで使い、VersionLog を有効にします。 |
 
-StartupMode はプリセットです。WAL の同期方式とエンジンの書き込み応答保証は別の設定です。クラスタや明示的な耐久性設定を含めて構成するには、`engine::AkkEngineOptions` でエンジンを開き、`AkkaraDB::fromEngine()` に渡します。null でないエンジンの所有権が移ります。
+起動モードは設定の組み合わせです。WAL をどう同期するかと、どこまで書き込んでから成功を返すかは、別々に確認してください。クラスタや耐久性を細かく指定するには、`engine::AkkEngineOptions` でエンジンを開き、`AkkaraDB::fromEngine()` へ渡します。引数には null でないエンジンを渡し、その所有権を移します。
 
 ## テーブル
 
-テーブルはメンバポインタで開きます。
+行のどのメンバーを主キーにするか、テーブルを開くときに指定します。
 
 ```cpp
 auto users = db->table<&User::id>("users");
 ```
 
-テーブル名は物理的なキー名前空間の一部です。テーブル名の変更は見た目の変更ではなく、保存データの移行です。
+`"users"` は保存キーを組み立てるときにも使われます。既存テーブルの名前を変えるなら、データを新しい名前空間へ移してください。引き出しのラベルを貼り替えただけでは、中身は引っ越しません。
 
 ## エンジンへのアクセス
 
-高レベルラッパーは下層エンジンを隠しません。
+エンジンの統計を直接読むには、`db->engine()` で参照を取ります。
 
 ```cpp
 auto& engine = db->engine();
 auto stats = engine.stats();
 ```
 
-`PackedTable` に型付きラッパーがない低レベル機能は `db->engine()` から使います。生のエンジンキーに対する `getAt()`、`history()`、`rollbackKey()`、`rollbackTo()` などが該当します。
+`getAt()`、`history()`、`rollbackKey()`、`rollbackTo()` など、生のエンジンキーを取る低レベル機能もこの参照から呼び出します。
 
 ## ライフサイクル
 
-`AkkaraDB` はエンジンを所有し、デストラクタで close しますが、サービスやテストでは明示的な close が便利です。
+終了する前に、テーブルやビュー、イテレータを使い終え、実行中の操作が完了するのを待ちます。終了のタイミングをコードで指定するなら、そこで `close()` を呼びます。
 
 ```cpp
 db->close();
 ```
 
-所有オブジェクトはコピー・ムーブできません。テーブル、ビュー、イテレータの利用と実行中の操作が終わるまで、所有オブジェクトとエンジンを保持してください。`close()` の後はそれらからストレージへアクセスできません。
+`AkkaraDB` は破棄時にもエンジンを閉じます。`AkkaraDB` 自体のコピーやムーブはできません。テーブルを使う間は所有オブジェクトとエンジンを保持し、`close()` の後はそれらのハンドルからストレージへアクセスしないでください。

@@ -1,33 +1,25 @@
 ---
 title: 低レベルアーキテクチャ
-description: AkkaraDB の低レベルコンポーネントと内部設計ページの案内。
+description: AkkaraDB がデータを読み書きし、障害から復旧し、ノード間で複製する仕組み。
 ---
 
-このページは、低レベル層の内部設計を読むための入口です。各コンポーネントの概要と使い方はそれぞれの配下に残し、このセクションでは技術的な構造の説明だけをまとめます。
+ここは AkkaraDB の配線図です。`put()` で渡した値がどこに置かれ、読み出すときにどこを探すのか。障害が起きたときに何を頼りに復旧するのか。その流れを部品ごとにたどれます。
 
 ## コンポーネントマップ
 
-| コンポーネント | アーキテクチャで扱う内容 |
+| コンポーネント | 確認できること |
 |---|---|
-| [AkkEngine](/akkaradb-native/ja/api/low-level/architecture/akkengine/) | 書き込み経路、読み取り経路、ストレージ構成要素、寿命、耐久性の境界。 |
-| [WAL](/akkaradb-native/ja/api/low-level/architecture/wal/) | 書き込み完了、同期、再生、チェックポイント、ログ削除。 |
-| [SST](/akkaradb-native/ja/api/low-level/architecture/sst/) | ソート済みテーブルファイル、検索と走査、flush、compaction、復旧、Manifest との境界。 |
-| [Manifest](/akkaradb-native/ja/api/low-level/architecture/manifest/) | 追記型のライフサイクルメタデータ、SST 状態、checkpoint、Blob 参照、Cluster の記録、復旧。 |
-| [Blob](/akkaradb-native/ja/api/low-level/architecture/blob/) | 行の外に置く値、参照、読み取り中の保持、解放。 |
-| [API サーバー](/akkaradb-native/ja/api/low-level/architecture/api-server/) | 通信方式、フレーミング、リクエスト制限、サーバーのライフサイクル。 |
-| [Cluster](/akkaradb-native/ja/api/low-level/architecture/cluster/) | 実行時ロール、ルーティング、レプリケーションフレーム、ACK、運用上の境界。 |
-| [VersionLog](/akkaradb-native/ja/api/low-level/architecture/version-log/) | 履歴保存、セグメントインデックス、復旧、保持、Blob との関係。 |
+| [AkkEngine](/akkaradb-native/ja/api/low-level/architecture/akkengine/) | 読み書きが通る経路、データと参照の寿命、書き込みが残る条件。 |
+| [WAL](/akkaradb-native/ja/api/low-level/architecture/wal/) | いつ書き込み完了を返すか、いつ同期するか、復旧時に何を再生し、いつ古いログを削除するか。 |
+| [SST](/akkaradb-native/ja/api/low-level/architecture/sst/) | ソート済みのファイルから値を探す流れ。MemTable の書き出し（flush）、ファイルをまとめ直す compaction、Manifest と連携した復旧。 |
+| [Manifest](/akkaradb-native/ja/api/low-level/architecture/manifest/) | 有効な SST や checkpoint、Blob 参照、Cluster の状態を追記で記録し、復旧で利用する仕組み。 |
+| [Blob](/akkaradb-native/ja/api/low-level/architecture/blob/) | 大きな値を行の外に置き、参照先を読み取り中に保持して、不要になったら解放する流れ。 |
+| [API サーバー](/akkaradb-native/ja/api/low-level/architecture/api-server/) | 通信方式ごとのメッセージ形式とリクエスト制限、サーバーの起動・終了。 |
+| [Cluster](/akkaradb-native/ja/api/low-level/architecture/cluster/) | 各ノードの役割、リクエストの振り分け、複製用フレーム、ACK が返る条件。 |
+| [VersionLog](/akkaradb-native/ja/api/low-level/architecture/version-log/) | 履歴をセグメントとして保存・検索する仕組みと、復旧・保持・Blob 参照の関係。 |
 
 ## 読む順番
 
-保存経路を理解したい場合は、まず [AkkEngine のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/akkengine/) を読んでください。WAL、MemTable、SST、Blob、VersionLog、snapshot の関係を扱います。
+全体をつかむなら、まず [AkkEngine のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/akkengine/) で、WAL、MemTable、SST、Blob、VersionLog、snapshot のつながりを確認します。
 
-クラッシュからの復旧には [WAL](/akkaradb-native/ja/api/low-level/architecture/wal/)、行の外に保存した値の寿命には [Blob](/akkaradb-native/ja/api/low-level/architecture/blob/) を参照してください。
-
-永続化されたソート済みテーブル、flush、compaction、または現在状態を持つ SST と履歴を持つ VersionLog の境界を確認したい場合は、[SST のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/sst/) を参照してください。
-
-復旧時にどの SST ファイルを生きている扱いにするか、compaction commit をどう永続化するか、checkpoint、Blob、Cluster 関連のメタデータをどう記録するかを確認したい場合は、[Manifest のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/manifest/) を参照してください。
-
-過去時点読み取り、履歴、rollback、保持、MVCC の境界を確認したい場合は、[VersionLog のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/version-log/) を参照してください。
-
-プロセス外へ公開する場合やノード間で複製する場合は、[API サーバーのアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/api-server/) と [Cluster のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/cluster/) を参照してください。
+クラッシュ後にどこまで戻れるかを知りたいなら、[WAL](/akkaradb-native/ja/api/low-level/architecture/wal/) の完了条件と、[Manifest](/akkaradb-native/ja/api/low-level/architecture/manifest/) が compaction 後の SST をどう確定するかを続けて読んでください。過去の値を読むときは [VersionLog](/akkaradb-native/ja/api/low-level/architecture/version-log/) で rollback と MVCC を扱います。

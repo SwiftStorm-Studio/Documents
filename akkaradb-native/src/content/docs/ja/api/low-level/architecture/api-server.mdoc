@@ -1,71 +1,71 @@
 ---
 title: API サーバーのアーキテクチャ
-description: AkkEngine API サーバーの通信方式、フレーミング、制限値、寿命管理。
+description: AkkEngine API サーバーのフレーム形式、通信上限、起動・停止の仕組みを説明します。
 ---
 
-このページは、API サーバーがネットワークリクエストをどのように `AkkEngine` へ対応付けるかを理解したい場合に読むページです。起動方法とクライアントからの呼び出し例は [API サーバーの使い方](/akkaradb-native/ja/api/low-level/api-server/usage/) に分けています。
+API サーバーが受け取るデータの形式と、受け付けたリクエストを `AkkEngine` へ渡す仕組みを説明します。サーバーを起動してクライアントから試す場合は、[API サーバーの使い方](/akkaradb-native/ja/api/low-level/api-server/usage/) を参照してください。
 
 ## 実行時の構造
 
-API サーバーのコードは `akkara/akkserver/` にあり、AGPLv3 で別ライセンスになっています。サーバー有効ビルドを配布する場合は、この境界を確認してください。
+API サーバーのコードは `akkara/akkserver/` にあり、ライセンスは AGPLv3 です。サーバーを有効にしたビルドを配布するときは、適用されるライセンスを確認してください。
 
-エンジン起動時、`AkkEngine::open()` は `components.apiEnabled` を確認します。有効であれば、API サーバーバックエンドを読み込むか既存の生成元を使い、設定された通信方式向けの集約サーバーを作成し、ストレージエンジン構成要素の準備が終わった後に起動します。
+`AkkEngine::open()` は `components.apiEnabled` が有効なら、API サーバーのバックエンドを読み込むか、すでに登録してある生成処理を使います。設定した通信方式を扱うサーバー本体を作り、ストレージの準備ができてから起動します。
 
-サーバーの寿命はエンジンの寿命に従います。`AkkEngine::open()` の途中で起動し、`close()` またはエンジン破棄時に停止します。
+サーバーが動くのはエンジンを開いている間です。`AkkEngine::open()` の処理中に起動し、`close()` を呼ぶか、エンジンを破棄すると止まります。
 
 ## 通信方式バックエンド
 
 | バックエンド | 役割 |
 |---|---|
-| HTTP | 手元での確認、スクリプト、簡単なサービス境界。 |
-| TCP | コンパクトな AK1 バイナリプロトコル、バージョン 1。 |
-| gRPC | Protobuf/gRPC サポートがある場合の型付き RPC インターフェイス。 |
+| HTTP | 手元での動作確認、スクリプト、小規模なサービス連携。 |
+| TCP | コンパクトなバイナリ通信。AK1 バージョン 1 を使用。 |
+| gRPC | Protobuf/gRPC 対応のビルドで使える、型付きの RPC。 |
 
-どの通信方式も、最終的には同じ `AkkEngine` 操作へ対応付けられます。API サーバーはスキーマ認識を追加しません。キーと値は生のバイト列のままです。
+どの通信方式でも、サーバーが呼ぶのは同じ `AkkEngine` の操作です。キーと値は生のバイト列として受け渡します。スキーマの解釈は、これらの操作を呼び出す側が行います。
 
 ## HTTP バイナリレスポンス
 
-HTTP レスポンスボディは、明示的にテキストを返すエンドポイントを除き、リトルエンディアンのバイナリエンコードです。
+次の表は、HTTP の主なバイナリレスポンスのボディです。複数バイトの整数はリトルエンディアンで返ります。テキストや JSON を返すエンドポイントには、それぞれの形式を使います。
 
 | エンドポイント | ボディ |
 |---|---|
-| `/v1/exists` | `[exists:u8]`。`1` が存在、`0` が不存在。 |
+| `/v1/exists` | `[exists:u8]`。見つかった場合は `1`、見つからない場合は `0`。 |
 | `/v1/count` | `[count:u64le]`。 |
 | `/v1/scan` | `[count:u32le][truncated:u8]{row}*`。 |
 | `/v1/history` | `[count:u32le][truncated:u8]{entry}*`。 |
 | `/v1/batchGet` | `[count:u32le]{[status:u8][value_len:u32le][value bytes]}*`。 |
-| `/v1/stats` | リトルエンディアンのコンパクトな統計。`format=json` で standalone 統計の JSON を選択。 |
+| `/v1/stats` | リトルエンディアンのコンパクトな統計。`format=json` を渡すと standalone 用の統計が JSON で返ります。 |
 
-scan の行は次の形です。
+範囲スキャンでは、1 行を次の形式で返します。
 
 ```text
 [key_len:u16le][value_len:u32le][key bytes][value bytes]
 ```
 
-history のエントリは次の形です。
+履歴では、1 件のエントリを次の形式で返します。
 
 ```text
 [seq:u64le][source_node_id:u64le][timestamp_ns:u64le][flags:u32le][value_len:u32le][value bytes]
 ```
 
-`truncated` が `1` の場合、設定値またはリクエストされた `limit` に到達して途中で切られています。続きが必要な場合は、`limit` を増やすか、後続の範囲リクエストを組み立てます。
+`truncated` が `1` なら、サーバーの上限か、リクエストの `limit` に達したところで結果が切れています。続きを取得するには、`limit` を増やすか、続きの範囲を指定して再度リクエストします。
 
 ## HTTP ストリーミング
 
-ストリーミングボディは 5 バイトの前置きから始まります。
+ストリーミングのボディは、先頭の 5 バイトで種類を判別できます。
 
-| ストリーム | 前置き |
+| ストリーム | 先頭 5 バイト |
 |---|---|
 | scan | `AKKS\x01` |
 | history | `AKKH\x01` |
 
-chunk を展開した後のボディは、次のフレーム列です。
+HTTP のチャンクをデコードしたボディには、次の形式のフレームが順に並びます。
 
 ```text
 [frame_type:u8][payload_len:u32le][payload bytes]
 ```
 
-フレーム種別 `1` は項目です。scan の項目ペイロードは非ストリーミング scan と同じ行形式です。history の項目ペイロードは非ストリーミング history と同じエントリ形式ですが、外側の `count` と `truncated` は付きません。
+フレーム種別 `1` は結果 1 件です。範囲スキャンなら通常のレスポンスと同じ行形式、履歴なら通常と同じエントリ形式を使います。履歴の各フレームには、全体の `count` と `truncated` は付きません。
 
 フレーム種別 `2` は終端フレームです。
 
@@ -73,11 +73,11 @@ chunk を展開した後のボディは、次のフレーム列です。
 [emitted_count:u32le][truncated:u8]
 ```
 
-HTTP ストリーミングはサーバーからの返し方を変えるだけです。エンジン側のスナップショット意味論を変えるものではありません。
+HTTP ストリーミングが変えるのは、結果の送り方です。どの時点のデータを読むかは、エンジンのスナップショットの規則に従います。
 
 ## TCP プロトコル
 
-TCP 通信方式は AK1 バイナリフレームを使います。リクエストフレームは 16 バイトのヘッダーから始まります。
+TCP では AK1 バイナリフレームを使います。リクエストの先頭には 16 バイトのヘッダーがあります。
 
 ```text
 char[4] magic = "AK1Q"
@@ -97,19 +97,19 @@ u32     request_id
 u32     val_len
 ```
 
-TCP リクエストは次の形です。
+ヘッダーに続けて、キー、値、CRC32C をこの順に送ります。
 
 ```text
 [request header][key bytes][value bytes][crc32c:u32le]
 ```
 
-リクエスト CRC32C は `key bytes + value bytes` を対象にします。レスポンスは次の形です。
+リクエストの CRC32C は `key bytes + value bytes` に対して計算します。レスポンスは次の形式です。
 
 ```text
 [response header][value bytes][crc32c:u32le]
 ```
 
-レスポンス CRC32C は value bytes だけを対象にします。
+レスポンスの CRC32C は値のバイト列だけを対象にします。
 
 ## TCP 操作
 
@@ -143,7 +143,7 @@ TCP リクエストは次の形です。
 | `0x1A` | `TX_EXEC` |
 | `0x1B` | `STATS_JSON` |
 
-status の値は次の通りです。
+レスポンスの `status` は次の値を取ります。
 
 | Status | 意味 |
 |---:|---|
@@ -157,7 +157,7 @@ status の値は次の通りです。
 | `0x07` | `TX_UNAVAILABLE` |
 | `0xFF` | エラー |
 
-`request_id` はレスポンスへそのまま返されます。1 つの接続で複数のリクエストをパイプライン処理する場合、レスポンスの対応付けに使います。
+サーバーは、受け取った `request_id` をレスポンスにそのまま入れます。1 本の接続で、応答を待たずに次のリクエストを送る場合は、この ID でリクエストと応答を対応付けます。
 
 ## TCP ペイロード規約
 
@@ -172,63 +172,69 @@ status の値は次の通りです。
 | `PUT_HINTED`、`REMOVE_HINTED` | 対象キー | `[fp64:u64le][miniKey:u64le]`。`PUT_HINTED` の場合は後ろに値を追加。 |
 | `FORCE_SYNC`、`FORCE_FLUSH`、`RUN_BLOB_GC`、`STATS`、`STATS_JSON`、`PING` | 空 | 空 |
 
-TCP の scan レスポンスは `[count:u32le][truncated:u8]{row}*` です。TCP の history レスポンスは `[count:u32le]{entry}*` です。HTTP history と違い、非ストリーミング TCP history には `truncated` バイトがありません。
+TCP の範囲スキャンは `[count:u32le][truncated:u8]{row}*` で返します。TCP の履歴を一括で返す場合は `[count:u32le]{entry}*` です。履歴で `truncated` バイトが付くのは HTTP の一括レスポンスです。
 
-`SCAN_STREAM` と `HISTORY_STREAM` は、同じ `request_id` を持つ複数の `AK1S` レスポンスを送ります。各レスポンスの値が 1 つのストリームフレームです。
+`SCAN_STREAM` と `HISTORY_STREAM` では、サーバーが同じ `request_id` で複数の `AK1S` レスポンスを返します。レスポンスの値一つにつき、ストリームのフレームが一つ入ります。
 
 ```text
 [frame_type:u8][payload_len:u32le][payload bytes]
 ```
 
-フレーム種別 `1` は項目、フレーム種別 `2` は終端です。終端ペイロードは `[emitted_count:u32le][truncated:u8]` です。
+フレーム種別 `1` は結果 1 件、`2` はストリームの終端です。終端のペイロードは `[emitted_count:u32le][truncated:u8]` です。
 
 ## gRPC 通信方式
 
-gRPC 通信方式は、同じエンジン操作に対応する単項呼び出しと、scan/history 向けのサーバーストリーミング呼び出しを提供します。サービス名は `akkaradb.grpcapi.v1.AkkaraDB` です。
+gRPC のサービス名は `akkaradb.grpcapi.v1.AkkaraDB` です。ほかの通信方式と同じエンジン操作を unary RPC で呼び出せます。範囲スキャンや履歴は、サーバーから結果を順に送るストリームでも取得できます。
 
-スキーマは `akkara/akkserver/proto/akkaradb_grpc.proto` です。単項呼び出しは、バイト列のキー・値操作、ヒント付き put/remove、バッチ、履歴と詳細結果を含むロールバック、サーバーのトランザクション、同期、フラッシュ、Blob GC、統計に対応します。ストリーミングには `ScanStream`、`HistoryStream`、`ScanTransactionStream` があります。エンジンが管理するサーバーでは、送信と受信それぞれに 1 メッセージ当たり 64 MiB の上限があります。
+スキーマは `akkara/akkserver/proto/akkaradb_grpc.proto` にあります。unary RPC では、キーと値の操作、ヒント付きの put/remove、バッチ処理、履歴の取得、詳細結果を返すロールバック、サーバーのトランザクション、同期、フラッシュ、Blob GC、統計の取得ができます。ストリーミングには `ScanStream`、`HistoryStream`、`ScanTransactionStream` を使います。エンジンが管理するサーバーでは、送信・受信とも 1 メッセージにつき 64 MiB が上限です。
 
-gRPC はビルド構成に依存します。Protobuf/gRPC サポートがない場合、gRPC バックエンドは実際のサーバー通信方式として利用できません。gRPC には、`api.grpcPort`、`api.grpcWorkerThreads`、`api.grpcCompletionQueues`、`api.grpcMinPollers`、`api.grpcMaxPollers`、`api.grpcMaxConcurrentStreams`、`api.grpcResourceQuotaBytes`、`api.grpcMaxBatchItems`、`api.grpcMaxScanItems`、`api.grpcMaxHistoryEntries` が反映されます。
+gRPC を使うには、Protobuf/gRPC 対応のバックエンドをビルドに含めます。ポートと実行設定は `api.grpcPort`、`api.grpcWorkerThreads`、`api.grpcCompletionQueues`、`api.grpcMinPollers`、`api.grpcMaxPollers` で調整します。同時ストリーム数とリソース上限は `api.grpcMaxConcurrentStreams` と `api.grpcResourceQuotaBytes`、各処理の件数上限は `api.grpcMaxBatchItems`、`api.grpcMaxScanItems`、`api.grpcMaxHistoryEntries` です。
 
-`api.transportMode == TLS` の場合、gRPC で暗号化された資格情報を使うには `api.tls.certPath` と `api.tls.keyPath` の両方が必要です。片方だけを指定するとエラーになり、両方とも空の場合は非暗号化の資格情報を使います。証明書と鍵に加え、CA パスと `api.tls.verifyPeer = true` を指定すると、検証済みのクライアント証明書を要求します。
+`api.transportMode == TLS` で gRPC の通信を暗号化するには、`api.tls.certPath` と `api.tls.keyPath` を両方指定します。片方だけ指定するとエラーになります。両方とも空の場合、gRPC は暗号化なしで接続を受け付けます。証明書と鍵に加えて CA パスと `api.tls.verifyPeer = true` を指定すると、クライアントの証明書を要求して検証します。
 
 ## Standalone トランザクション
 
-Standalone エンジンでは、HTTP、TCP、gRPC が同じセッションレジストリを使います。16 バイトのハンドルはそのエンジンの接続や通信方式をまたいで使用できます。一つのハンドルを同時に取得できる操作は一つです。ストリーミングトランザクションの scan は終了までハンドルを保持します。期限切れやエンジン終了時に、放棄されたセッションと読み取りスナップショットを解放します。
+Standalone エンジンは、HTTP、TCP、gRPC のトランザクションセッションをまとめて管理します。16 バイトのハンドルは、同じエンジンなら別の接続や通信方式でも使えます。同じハンドルを使って実行できる操作は、一度に一つです。トランザクションの範囲スキャンをストリーミングで取得する場合は、ストリームが終わるまでハンドルを占有します。期限切れやエンジン停止でセッションが放棄された場合は、ハンドルと読み取りスナップショットを解放します。
 
 | 通信方式 | 開始・制御 | データ操作 |
 |---|---|---|
-| HTTP | `POST /v1/transaction/begin` の空ボディまたはバイト値 `0` は Serializable、`1` は Snapshot Isolation。返されたハンドルを 32 桁の 16 進数にして、`commit`、`rollback`、`active` へ `X-Akkara-Transaction` で送信。 | `/v1/transaction/*` の専用ルートへ対応するメソッド、パラメータ、ボディを送信。 |
-| TCP | `TX_BEGIN` は空キーと同じ任意の分離レベルバイトを使用。`TX_COMMIT`、`TX_ROLLBACK`、`TX_ACTIVE` は空キーと 16 バイトの生のハンドルを使用。 | `TX_EXEC` は元のキーと `[handle:16][inner opcode:u8][original payload]` を使用。成功時は内側の操作の形式で応答。 |
-| gRPC | `BeginTransaction`、`CommitTransaction`、`RollbackTransaction`、`TransactionActive` が生のハンドルを含む型付きメッセージを使用。 | `ExecuteTransaction` はハンドルと一つの操作を指定。`ScanTransactionStream` はトランザクションの scan をストリーミング。 |
+| HTTP | `POST /v1/transaction/begin` に空のボディか 1 バイトの `0` を送ると Serializable、`1` なら Snapshot Isolation で開始します。取得したハンドルを 32 桁の 16 進数に変換し、`commit`、`rollback`、`active` では `X-Akkara-Transaction` で送ります。 | `/v1/transaction/*` の専用ルートを使い、操作に対応したメソッド、パラメータ、ボディを送ります。 |
+| TCP | `TX_BEGIN` のキーは空で、分離レベルは HTTP と同じ 1 バイトを任意で送ります。`TX_COMMIT`、`TX_ROLLBACK`、`TX_ACTIVE` では空キーと 16 バイトの生のハンドルを送ります。 | `TX_EXEC` では元のキーと `[handle:16][inner opcode:u8][original payload]` を送ります。成功時の応答は、内側の操作と同じ形式です。 |
+| gRPC | `BeginTransaction`、`CommitTransaction`、`RollbackTransaction`、`TransactionActive` は、ハンドルをバイト列で扱う型付きメッセージを使います。 | `ExecuteTransaction` にハンドルと操作を一つ渡します。範囲スキャンを順に受け取る場合は `ScanTransactionStream` を使います。 |
 
-データ操作は get、put、remove、exists、batch get、count、scan に対応します。HTTP の 409 は使用中または楽観的分離の競合、410 はデータ操作や終了時の無効ハンドル、503 はセッションが利用できないことを示します。コミット結果が不明な場合は 500 と `TRANSACTION_OUTCOME_UNKNOWN` を返します。TCP は上記のトランザクションステータスを使い、gRPC は楽観的分離の競合で `ABORTED`、コミット結果が不明な場合に `UNKNOWN` を返します。active が false の場合、ハンドルは無効です。以前のコミット結果は示しません。
+セッション内で使えるデータ操作は get、put、remove、exists、batch get、count、scan です。HTTP では、ハンドルが使用中か楽観的同時実行制御で競合した場合に 409、データ操作や終了時にハンドルが無効なら 410、セッション自体を利用できなければ 503 を返します。コミット結果が分からない場合は 500 と `TRANSACTION_OUTCOME_UNKNOWN` が返ります。
+
+TCP は上の表のトランザクション用ステータスを使います。gRPC では、楽観的同時実行制御の競合は `ABORTED`、コミット結果が分からない場合は `UNKNOWN` です。active が false なら、現在そのハンドルは使えません。以前のコミットの成否は、この情報だけでは分かりません。
 
 ## 詳細ロールバックと統計
 
-詳細ロールバックの `execution` は 0（即時）、1（即時に試行し失敗項目を延期）、2（次回起動時）です。`conflict` は 0（変更済みなら失敗）、1（最新を上書き）です。HTTP では詳細用エンドポイント、TCP ではシーケンスの後にオプション 2 バイト、gRPC では詳細用メソッドを使います。バイナリの結果は `[operation_id:16][count:u32le]` で始まり、項目ごとに `[status:u8][key_len:u32le][message_len:u32le][key][message]` が続きます。項目の 0～3 は適用、延期、競合、永続的な失敗です。
+詳細ロールバックでは、実行時期を `execution` で選びます。0 は即時、1 は即時に試して失敗した項目を後で実行、2 は次回起動時です。`conflict` は 0 なら変更済みの項目で失敗し、1 なら最新の値を上書きします。
 
-Standalone の JSON 統計は、HTTP の `/v1/stats?format=json`、TCP の `STATS_JSON`、gRPC の `Stats` に `include_standalone_json=true` を指定して取得します。従来のコンパクトな統計形式も利用できます。
+HTTP では詳細用エンドポイント、gRPC では詳細用メソッドを使います。TCP では、シーケンスのあとに 2 バイトのオプションを送ります。バイナリの結果は `[operation_id:16][count:u32le]` に続けて、各項目を `[status:u8][key_len:u32le][message_len:u32le][key][message]` の形式で返します。項目のステータス 0～3 は、適用、延期、競合、恒久的な失敗の順です。
+
+Standalone 用の統計を JSON で取得するには、HTTP なら `/v1/stats?format=json`、TCP なら `STATS_JSON` を使います。gRPC では `Stats` に `include_standalone_json=true` を指定します。従来のコンパクトな形式でも取得できます。
 
 ## Cluster のルーティングエラー
 
-HTTP はルーティングの JSON を返します。ルーティングの競合は 409、ターゲットなしや転送不能は 503、転送ペイロード上限は 413、結果不明は 500 です。TCP はフレームエラーとして扱わず、同じ JSON を持つ `ROUTING_ERROR` を返します。gRPC は `FAILED_PRECONDITION`、結果不明の場合は `UNKNOWN` のエラー詳細に JSON を入れます。ターゲットのヒントをどう使うかはクライアントが判断します。変更操作を再試行する前に [Cluster アーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/cluster/#ルーティングと再試行の境界) を参照してください。
+HTTP はルーティングエラーの詳細を JSON で返します。ルーティングの競合は 409、接続先がないか転送できない場合は 503、転送ペイロードが上限を超えた場合は 413、結果が分からない場合は 500 です。
+
+TCP は、フレーム自体が不正な場合と区別して、同じ JSON を添えた `ROUTING_ERROR` を返します。gRPC では `FAILED_PRECONDITION`、結果が分からない場合は `UNKNOWN` のエラー詳細に JSON が入ります。返された接続先の情報をもとに、次にどうするかはクライアントが決めます。変更を再試行する前に [Cluster アーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/cluster/#ルーティングと再試行の境界) を参照してください。
 
 ## 制限値とチューニング
 
-| オプション | 対象 | メモ |
+| オプション | 対象 | 何を制限するか |
 |---|---|---|
-| `api.httpMaxBatchItems` | HTTP バッチエンドポイント | 大きすぎるバッチボディを拒否します。 |
-| `api.httpMaxScanItems` | HTTP scan | 1 リクエストで返す、またはストリーミングする行数を制限します。 |
-| `api.httpMaxHistoryEntries` | HTTP history | 1 リクエストで返す、またはストリーミングする履歴エントリ数を制限します。 |
-| `api.httpMaxContentLength` | HTTP リクエストボディ | POST ボディによるメモリ使用量を制限します。 |
-| `api.tcpWorkerThreads` | TCP | `0` は自動動作です。 |
-| `api.tcpAcceptQueueLimit` | TCP | ワーカー待ちの受け入れ済みソケット数を制限します。 |
-| `api.tcpAcceptQueueTimeoutMs` | TCP | 待ちすぎたキュー内ソケットを落とします。`0` でタイムアウトを無効化します。 |
-| `api.tcpPipelineBatchLimit` | TCP | パイプライン化されたリクエストをまとめて処理する上限です。 |
-| `api.tcpMaxBatchItems` | TCP バッチエンドポイント | 大きすぎるバッチペイロードを拒否します。 |
-| `api.tcpMaxPendingResponseBytes` | TCP | 保留中の応答に適用するバックプレッシャー上限。 |
-| `api.tcpReadTimeoutMs` | TCP | アイドル状態または部分フレーム読み取りのタイムアウトです。`0` で無効化します。 |
-| `api.tcpWriteTimeoutMs` | TCP | レスポンス書き込みのタイムアウトです。`0` で無効化します。 |
+| `api.httpMaxBatchItems` | HTTP のバッチ操作 | 一つのバッチに含められる項目数。超過したリクエストは拒否します。 |
+| `api.httpMaxScanItems` | HTTP の範囲スキャン | 1 リクエストで返す行数。ストリーミングにも適用します。 |
+| `api.httpMaxHistoryEntries` | HTTP の履歴取得 | 1 リクエストで返す履歴の件数。ストリーミングにも適用します。 |
+| `api.httpMaxContentLength` | HTTP のリクエストボディ | POST のボディを受け取るためのメモリ使用量を抑えます。 |
+| `api.tcpWorkerThreads` | TCP | ワーカーのスレッド数です。`0` なら自動で決まります。 |
+| `api.tcpAcceptQueueLimit` | TCP | 接続受付後、ワーカーの空きを待てるソケットの数。 |
+| `api.tcpAcceptQueueTimeoutMs` | TCP | ソケットがキューで待てる時間。超過すると閉じます。`0` なら時間で打ち切りません。 |
+| `api.tcpPipelineBatchLimit` | TCP | 応答待ちを挟まず送られたリクエストを、まとめて処理する際の件数。 |
+| `api.tcpMaxBatchItems` | TCP のバッチ操作 | 一つのバッチに含められる項目数。超過したリクエストは拒否します。 |
+| `api.tcpMaxPendingResponseBytes` | TCP | 送り切っていない応答に対するバックプレッシャー上限。 |
+| `api.tcpReadTimeoutMs` | TCP | データを渡さない接続や、途中までしか届いていないフレームを待てる時間。`0` なら無効です。 |
+| `api.tcpWriteTimeoutMs` | TCP | レスポンスの書き込みを待つ時間。`0` なら無効です。 |
 
-ローカル開発では既定値から始めるのが自然です。制限値は、リクエストサイズ、同時接続数、レスポンスのバックプレッシャーを測ってから調整してください。
+手元で試すときは既定値から始めます。リクエストのサイズ、同時接続数、発生しているバックプレッシャーを測り、必要に応じて上限を調整してください。

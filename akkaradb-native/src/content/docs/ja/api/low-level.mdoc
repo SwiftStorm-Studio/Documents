@@ -1,30 +1,30 @@
 ---
 title: 低レベル API
-description: AkkEngine、API サーバー、Cluster、VersionLog を含む Native 低レベル層。
+description: AkkEngine でバイト列を読み書きし、耐久性や複製、履歴を設定するための案内。
 ---
 
-低レベル API セクションは、Native のエンジン層を直接扱うための場所です。バイト列指向のストレージ制御、別プロセスからのエンジンアクセス、レプリケーション実行層、履歴とロールバックの基本操作を扱いたい場合に使います。
+キーと値をどんなバイト列にするか、自分で決めたいときは `AkkEngine` を使います。読み書きに加えて、ディスクへ同期するタイミングや、他のプロセスからの接続、ノード間の複製もこの層で設定します。
 
 ## コンポーネント
 
 | コンポーネント | 読む内容 |
 |---|---|
-| `AkkEngine` | バイト列キー / 値の基本操作、スキャン、設定、統計、ストレージ挙動、エンジンのライフサイクル。 |
-| API サーバー | HTTP、TCP、gRPC から `AkkEngine` インスタンスを扱う方法。 |
-| Cluster | Primary / Replica の複製、Raft、パーティションルーティング、STRIPE 配置、ノード設定。 |
-| VersionLog | 履歴、過去時点読み取り、ロールバック、ファイル配置、運用上の制限。 |
+| `AkkEngine` | エンジンを開いてキーと値を読み書きします。範囲を読むには `scan()` を使います。 |
+| API サーバー | 別プロセスから HTTP、TCP、gRPC で `AkkEngine` にアクセスします。 |
+| Cluster | データを複製・分割します。Primary と Replica の構成、Raft、パーティションの振り分け、STRIPE 配置を扱います。 |
+| VersionLog | 過去の値を読み、変更を巻き戻します。履歴の保存先や保持の条件も確認できます。 |
 
 ## 目的別に読む
 
 | 目的 | ページ |
 |---|---|
 | `AkkEngine` を直接使う | [AkkEngine の使い方](/akkaradb-native/ja/api/low-level/akkengine/usage/) |
-| エンジンの保存経路を理解する | [AkkEngine のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/akkengine/) |
-| 再起動後に復旧できる書き込みの条件を調べる | [WAL と耐久性](/akkaradb-native/ja/api/low-level/architecture/wal/) |
+| 書き込んだ値がどこを通り、どう読み出されるか知る | [AkkEngine のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/akkengine/) |
+| どの書き込みが再起動後も残るか知る | [WAL と耐久性](/akkaradb-native/ja/api/low-level/architecture/wal/) |
 | エンジンオプションを設定する | [AkkEngine の設定オプション](/akkaradb-native/ja/api/low-level/options/) |
-| 実行時カウンタを読む | [AkkEngine の統計情報](/akkaradb-native/ja/api/low-level/stats/) |
-| エンジンをネットワーク API として公開する | [API サーバー](/akkaradb-native/ja/api/low-level/api-server/) |
-| レプリケーションモードを選び、構成する | [Cluster](/akkaradb-native/ja/api/low-level/cluster/) |
+| 読み書きの件数や待ち時間を調べる | [AkkEngine の統計情報](/akkaradb-native/ja/api/low-level/stats/) |
+| 別プロセスから接続できるようにする | [API サーバー](/akkaradb-native/ja/api/low-level/api-server/) |
+| どの方式でデータを複製するか選ぶ | [Cluster](/akkaradb-native/ja/api/low-level/cluster/) |
 | 履歴とロールバックを使う | [VersionLog](/akkaradb-native/ja/api/low-level/version-log/) |
 
 C++ 構造体やテーブル操作については、[高レベル API](/akkaradb-native/ja/api/high-level/)を参照してください。

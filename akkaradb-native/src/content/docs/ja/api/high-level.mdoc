@@ -1,34 +1,34 @@
 ---
 title: 高レベル API
-description: AkkEngine の上にある Native C++ の型付きテーブル API。
+description: AkkaraDB Native を C++ に組み込み、型付きテーブルを使うための案内。
 ---
 
-Native の高レベル API は、`akkaradb/AkkaraDB.hpp` にある C++ 向けの型付きテーブル層です。`AkkEngine` の直接的な保存モデルはそのまま使いつつ、C++ 構造体、主キー、セカンダリインデックス、クエリ式、参照、結合、スキーマフックを扱えるようにします。
+C++ の構造体をそのまま行として扱うなら、`akkaradb/AkkaraDB.hpp` から始めてください。主キーで行を読み書きし、二次インデックスやクエリで探せます。テーブルをまたぐ参照や JOIN、外部キーのフックもここで扱います。
 
-C++ アプリケーションに AkkaraDB Native を組み込み、バイト列のキー / 値を自分で組み立てずにテーブル風の API を使いたい場合に向いています。バイナリのキーレイアウトを完全に制御したい場合、サーバー / プロトコル層を作る場合、エンジンの内部挙動を直接検証したい場合は、低レベルの `AkkEngine` API を使います。
+キーや値のバイト列を指定したい場合、独自の通信プロトコルを組み込みたい場合、またはエンジンの動作を直接調べたい場合は、低レベルの `AkkEngine` API が入口です。
 
 ## 目的別に読む
 
-| 目的 | ページ |
+| やりたいこと | 読むページ |
 |---|---|
-| データベースを開き、構造体を定義し、型付きテーブル操作を使う | [高レベル API の使い方](/akkaradb-native/ja/api/high-level/usage/) |
-| 型付きテーブル、インデックス、参照、結合、スキーマフックが `AkkEngine` にどう対応するかを理解する | [高レベル API のアーキテクチャ](/akkaradb-native/ja/api/high-level/architecture/) |
-| 所有オブジェクトと起動モードを設定する | [AkkaraDB](/akkaradb-native/ja/api/high-level/akkaradb/) |
-| 型付き CRUD、スキャン、インデックス、フック、行 ID を使う | [PackedTable](/akkaradb-native/ja/api/high-level/packed-table/) |
-| C++ の型付きクエリ式とインデックス計画を理解する | [Query](/akkaradb-native/ja/api/high-level/query/) |
-| 行 ID 参照と型付き結合を扱う | [Ref と Join](/akkaradb-native/ja/api/high-level/refs-joins/) |
-| スキーマフックと外部キーアクションを登録する | [Schema と Foreign Key](/akkaradb-native/ja/api/high-level/schema/) |
-| 値のエンコードと移行境界を理解する | [BinPack と Compatibility](/akkaradb-native/ja/api/high-level/binpack/) |
+| データベースを開き、最初の行を読み書きする | [高レベル API の使い方](/akkaradb-native/ja/api/high-level/usage/) |
+| 型付きの操作がエンジンでどう処理されるかを知る | [高レベル API のアーキテクチャ](/akkaradb-native/ja/api/high-level/architecture/) |
+| 起動モードを選ぶ、終了時の扱いを確認する | [AkkaraDB](/akkaradb-native/ja/api/high-level/akkaradb/) |
+| 行を読み書きする、スキャンやインデックスを使う | [PackedTable](/akkaradb-native/ja/api/high-level/packed-table/) |
+| C++ で絞り込む、インデックスが使われる条件を調べる | [クエリ](/akkaradb-native/ja/api/high-level/query/) |
+| 行 ID で別の行を参照する、テーブルを結合する | [参照と JOIN](/akkaradb-native/ja/api/high-level/refs-joins/) |
+| テーブルを登録し、削除・更新時の外部キーの動作を決める | [Schema と外部キー](/akkaradb-native/ja/api/high-level/schema/) |
+| 保存形式を確かめ、構造体の変更に備える | [BinPack と互換性](/akkaradb-native/ja/api/high-level/binpack/) |
 
 ## 主な型
 
-| 型 | 役割 |
+| 型・宣言 | 役割 |
 |---|---|
 | `akkaradb::AkkaraDB` | `engine::AkkEngine` を所有し、型付きテーブルを開きます。 |
-| `akkaradb::PackedTable<&T::id>` | C++ 構造体を主キーで保存し、型付き CRUD、走査、クエリ、インデックス、参照、結合ヘルパーを提供します。 |
-| `AKKARADB_REF_ENTITY(Type, PrimaryKey)` | 参照とスキーマ外部キーに使う主キーの型情報を宣言します。 |
-| `PackedTable::QueryView` | C++ のネイティブクエリを保持し、インデックス計画、射影、集約、整列、診断を扱います。 |
-| `akkaradb::Ref<T>` | 別エンティティへの安定した行 ID ベースの参照を保存します。 |
-| `akkaradb::AkkaraDB::Schema` | テーブルと外部キー風のフック動作を登録します。 |
+| `akkaradb::PackedTable<&T::id>` | C++ の構造体を主キーで保存します。行の読み書き、スキャン、クエリ、インデックス、参照、JOIN の窓口です。 |
+| `AKKARADB_REF_ENTITY(Type, PrimaryKey)` | 参照やスキーマの外部キーで使う主キーの型情報を宣言します。 |
+| `PackedTable::QueryView` | C++ のクエリを保持します。インデックス計画、射影、集約、並べ替えと、その診断を扱えます。 |
+| `akkaradb::Ref<T>` | 安定した行 ID で別の行を指します。 |
+| `akkaradb::AkkaraDB::Schema` | テーブルを登録し、外部キーに応じて動くフックを設定します。 |
 
-この層の保存先は引き続き `AkkEngine` です。WAL、memtable、SSTable、blob、VersionLog、API サーバー、クラスタの挙動は、データベースを開くときに指定したエンジンオプションによって決まります。
+データを保存するのは `AkkEngine` です。WAL、MemTable、SSTable、Blob、VersionLog、API サーバー、クラスタの挙動は、データベースを開くときのエンジン設定で決まります。

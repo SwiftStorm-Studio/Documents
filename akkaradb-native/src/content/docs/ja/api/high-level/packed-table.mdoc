@@ -1,11 +1,13 @@
 ---
 title: PackedTable
-description: 型付き CRUD、スキャン、インデックス、row id、更新フック、変更不可フィールドの操作。
+description: C++ の構造体を読み書きし、主キー、インデックス、更新フックを使う方法。
 ---
 
-`PackedTable<&T::id>` は高レベル API の中心になる型付きテーブル API です。C++ aggregate を primary key ごとに 1 つのエンコード済み値として保存し、row-id mapping や secondary index などのテーブル metadata も管理します。
+`PackedTable<&T::id>` では、C++ の集約型を主キーごとに 1 行として読み書きします。行のエンコード、行 ID と主キーの対応付け、インデックスの更新はテーブルが引き受けます。
 
 ## テーブルを定義する
+
+構造体を用意し、主キーにするフィールドのメンバーポインタを指定してテーブルを開きます。
 
 ```cpp
 struct User {
@@ -18,26 +20,26 @@ struct User {
 auto users = db->table<&User::id>("users");
 ```
 
-メンバーポインタから主キーとエンティティ型を決めます。`Ref<User>` やスキーマの外部キーに使う場合は、名前空間スコープで `AKKARADB_REF_ENTITY(User, id)` を宣言します。
+ここでは `User::id` が主キーです。`Ref<User>` やスキーマの外部キーで型情報が必要になったら、名前空間スコープで `AKKARADB_REF_ENTITY(User, id)` を宣言します。
 
 ## 主要メソッド
 
-| メソッド | 挙動 |
+| メソッド | 何をするか |
 |---|---|
-| `put(entity)` | エンティティの主キーで挿入または置換します。 |
-| `get(pk)` | `std::optional<Entity>` を返します。 |
-| `getInto(pk, out)` | 呼び出し側が持つ格納先へ復号します。 |
-| `exists(pk)` | 現在行の存在を確認します。 |
-| `remove(pk)` | 行、row-id metadata、index entries を削除します。 |
-| `upsert(pk, fn)` | 読み込み、または default construct した上で primary key を設定し、callback 後に書き込みます。 |
-| `updatePrimaryKey(oldPk, entity)` | 行 ID を保ったまま新しい主キーへ移動します。 |
-| `rowIdOf(pk)`、`primaryKeyOf(rowId)` | 主キーと安定した行 ID の対応を双方向に読みます。 |
-| `getByRowId(rowId)` | 安定した行 ID から現在の行を読みます。 |
-| `count()` | テーブルのキー範囲の行数を数えます。 |
+| `put(entity)` | 主キーに対応する行へ挿入します。同じ主キーの行があれば置き換えます。 |
+| `get(pk)` | 見つかった行を `std::optional<Entity>` で返します。 |
+| `getInto(pk, out)` | 呼び出し側が用意した `out` に行をデコードします。 |
+| `exists(pk)` | 指定した主キーの行があるか確かめます。 |
+| `remove(pk)` | 行と、その行 ID の対応情報、インデックス項目を削除します。 |
+| `upsert(pk, fn)` | 既存行を読むか既定値で作り、主キーを設定します。`fn` を呼んでから書き込みます。 |
+| `updatePrimaryKey(oldPk, entity)` | 行 ID を維持したまま、別の主キーへ行を移します。 |
+| `rowIdOf(pk)`、`primaryKeyOf(rowId)` | 主キーから行 ID、行 ID から現在の主キーを引きます。 |
+| `getByRowId(rowId)` | 安定した行 ID を手がかりに、現在の行を読みます。 |
+| `count()` | テーブルのキー範囲にある行を数えます。 |
 
 ## スキャン
 
-`scanAll()` は table namespace 全体を scan します。`scan(startPk, endPk)` は half-open な primary-key range を scan します。
+全件なら `scanAll()`、主キーで区切るなら `scan(startPk, endPk)` を使います。開始キーは含み、終了キーは含みません。次の例では 200 は範囲の外です。
 
 ```cpp
 auto rows = users.scan(100ULL, 200ULL);
@@ -46,11 +48,11 @@ while (rows.hasNext()) {
 }
 ```
 
-返る `Entry` には `id` と `value` が含まれます。
+`Entry::id` で主キー、`Entry::value` でデコード済みの行を取り出します。
 
 ## インデックス
 
-インデックスは、そのインデックスで見つけたい行を書き込む前に登録します。
+インデックスで探したい行を保存する前に、そのインデックスを登録します。
 
 ```cpp
 auto byEmail = users.index<&User::email>();
@@ -58,31 +60,31 @@ auto matches = byEmail.find("alice@example.test");
 auto alice = users.findBy<&User::email>("alice@example.test");
 ```
 
-`indexed<&Field>()` は単一フィールド、`indexed<&First, &Second>()` は複合インデックス、`prefixIndexed<&Field>()` は対応する `starts_with()` 用の文字列プレフィックスを登録します。`collectionIndexed<&Field>()` はベクターに現れる整数・文字列の要素、`collectionIndexed<&Field, &Element::member>()` は各要素の直接メンバーを対象にします。要素の明示等値検索は `queryElement<...>(value)` を使います。
+単一フィールドなら `indexed<&Field>()`、複数フィールドなら `indexed<&First, &Second>()` を使います。対応する `starts_with()` の検索には、`prefixIndexed<&Field>()` で文字列の先頭一致用のインデックスを登録します。
+
+ベクターの中に含まれる値で行を探すには、整数・文字列の要素を `collectionIndexed<&Field>()` で登録します。要素が構造体の場合は、`collectionIndexed<&Field, &Element::member>()` で直接メンバーを指定します。要素の値を指定して等値検索する入口は `queryElement<...>(value)` です。
 
 ## 詳細
 
 ### 主キーの更新
 
-`put()` は同じ primary key の値を置き換える API です。identity 自体を移動する場合は `updatePrimaryKey()` を使います。
+同じ主キーの行を書き換えるときは `put()`、別の主キーへ移すときは `updatePrimaryKey()` を使います。
 
 ```cpp
 users.updatePrimaryKey(1, User{10, "alice@example.test", "Alice Cooper", 31});
 ```
 
-移動先 primary key は存在してはいけません。安定した row id は保たれるため、`Ref<T>` は引き続き解決できます。
-
-数値 primary key は順序を保つ byte order でエンコードされるため、range scan は自然な数値順になります。
+移動先の主キーは空いている必要があります。行 ID は変わらないため、保存済みの `Ref<T>` は引き続きその行を参照できます。数値の主キーは比較順を保つ形でエンコードするので、スキャンの結果も数値順になります。
 
 ### インデックスの管理
 
-prefix index は string-like field 専用で、`findBy<&Field>()` には使われません。`findBy<&Field>(value)` は最初に見つかったエンティティを返し、通常の field index が未登録なら例外を投げます。
+最初の一致だけが必要なら `findBy<&Field>(value)` を使います。この呼び出しには通常の単一フィールドインデックスが必要です。未登録のフィールドを指定すると例外になります。文字列プレフィックス用のインデックスは、`findBy()` とは別の検索経路です。
 
-挿入、置換、削除、主キー移動時にインデックス項目を更新します。書き込み側のハンドルでも同じインデックスを登録してください。登録は既存行を自動で追加しません。自動計画はカバレッジを確認して必要に応じてフォールバックし、明示検索は存在するインデックス項目だけを読みます。
+テーブルは、挿入、置換、削除、主キーの移動に合わせてインデックスを更新します。書き込みに使うハンドルでは、同じ内容を登録してください。後から登録しても、それ以前の行の項目は追加されません。自動計画では対象行を十分に網羅できるか確かめ、必要なら別の検索経路へ切り替えます。明示的なインデックス検索は、その時点で存在する項目を読みます。
 
 ### 更新フック
 
-`onUpdate<&Field>()` は既存行が置き換えられ、そのフィールドが変化したときに実行されます。
+既存行を置き換える際に指定フィールドが変わったときだけ、`onUpdate<&Field>()` が動きます。
 
 ```cpp
 users.onUpdate<&User::age>(
@@ -92,11 +94,11 @@ users.onUpdate<&User::age>(
 );
 ```
 
-フックは置換後のエンティティがエンコードされる前に動きます。テーブルの書き込み経路で実行されるため、決定的で局所的な処理に留めるのが安全です。
+フックは新しい行をエンコードする前に動きます。保存する値の正規化など、その行の情報だけで決まる短い処理に使えます。
 
 ### 変更不可フィールド
 
-`Immutable<T>` は、読み込み後または保存後に変更したくないフィールドを守ります。
+作成時に決めた値をその後の置換でも守るには、`Immutable<T>` を使います。
 
 ```cpp
 struct Account {
@@ -105,16 +107,18 @@ struct Account {
 };
 ```
 
-sealed immutable field を replacement 時に変更しようとすると例外を投げます。primary-key field には `Immutable<T>` を使えません。
+読み出した値は変更不可の状態です。置換時に保存済みの値を変更すると例外になります。主キーフィールドには `Immutable<T>` を使えません。
 
 ## 分散インデックス付きテーブル
 
-PARTITIONED Raft、`TWO_PHASE_COMMIT`、`GLOBAL_SNAPSHOT` を設定し、`AkkaraDB::fromEngine()` で開いたデータベースでは、分散インデックス付きテーブルを明示的に開けます。
+`PARTITIONED` Raft、`TWO_PHASE_COMMIT`、`GLOBAL_SNAPSHOT` を設定したエンジンを `AkkaraDB::fromEngine()` に渡し、分散インデックス付きのテーブルを開きます。
 
 ```cpp
 auto events = db->distributedIndexedTable<&Event::id, &Event::category>("events");
 ```
 
-主キーには bool 以外の整数、インデックスには整数または標準の文字列フィールドを使います。行スキーマに ref は含められません。すべての書き込み側で論理名、行スキーマ、フィールド集合をそろえます。行、インデックス項目、安定した行 ID の更新は 1 トランザクションで公開されます。バージョン付き物理名前空間と公開マーカーは型付き API が管理します。その名前空間へエンジン API で直接書き込むと、この管理を経由しません。
+主キーは `bool` 以外の整数型、インデックス対象は整数または `std::string` です。行の定義に `Ref<T>` は含められません。テーブルの論理名、行の定義、登録するフィールドは、書き込み側すべてでそろえます。
 
-既存の通常テーブルを移すには、書き込みを止めて `rebuildDistributedIndexedTable<&Event::id, &Event::category>("source", "events")` を新規の移行先に対して呼びます。取り込みにはトランザクションの上限が適用され、移行先では新しい行 ID が割り当てられます。移行先は取り込み成功時に公開されます。対応する分散計画は[クエリ](/akkaradb-native/ja/api/high-level/query/)を参照してください。
+行、インデックス項目、安定した行 ID の更新は、まとめて 1 回のトランザクションで公開します。型付き API がバージョン付きの物理名前空間と公開マーカーを管理します。この名前空間を生のエンジンキーで直接更新すると、その管理を経由しません。
+
+既存の通常テーブルを取り込む場合は、移行元の書き込みを止め、`rebuildDistributedIndexedTable<&Event::id, &Event::category>("source", "events")` を新しい名前に対して呼びます。取り込みにはトランザクションの上限がかかります。移行先には新しい行 ID が割り当てられ、取り込みに成功したときに公開されます。利用できる検索経路と制約は[クエリ](/akkaradb-native/ja/api/high-level/query/)を参照してください。

@@ -1,21 +1,23 @@
 ---
 title: AkkaraDB Native
-description: AkkaraDB のストレージエンジンと型付きテーブル API の Native C++ ドキュメント。
+description: C++ アプリに AkkaraDB を組み込むためのガイドと API リファレンス。
 ---
 
-AkkaraDB Native は C++ の組み込みデータベースです。バイト列を扱うストレージエンジンと、BinPack で C++ 構造体を保存する型付き API を提供します。別プロセスから接続する API サーバーや、ノード間でデータを複製する Cluster も選べます。
+C++ アプリの中にデータベースを置きたいなら、まずは[一行保存してみましょう](/akkaradb-native/ja/getting-started/)。`PackedTable` に構造体を渡すと、BinPack で保存できます。キーと値のバイト列を自分で決めたい場合は `AkkEngine` を使います。
+
+別プロセスから接続するなら API サーバー、複数のノードでデータを複製するなら Cluster が入口です。
 
 | 目的 | 読むページ |
 |---|---|
 | C++ 構造体を保存する | [はじめに](/akkaradb-native/ja/getting-started/)と[高レベル API](/akkaradb-native/ja/api/high-level/) |
-| キーと値をバイト列で制御する | [AkkEngine の使い方](/akkaradb-native/ja/api/low-level/akkengine/usage/)と[設定オプション](/akkaradb-native/ja/api/low-level/options/) |
+| キーと値のバイト列を自分で決める | [AkkEngine の使い方](/akkaradb-native/ja/api/low-level/akkengine/usage/)と[設定オプション](/akkaradb-native/ja/api/low-level/options/) |
 | ライブラリ、SDK、JNI をビルドする | [ビルドとインストール](/akkaradb-native/ja/build-and-install/)と[Kotlin/JVM 連携](/akkaradb-native/ja/jvm/) |
 | 別プロセスからデータベースに接続する | [API サーバー](/akkaradb-native/ja/api/low-level/api-server/) |
-| 複数ノードで複製・分割する | [Cluster](/akkaradb-native/ja/api/low-level/cluster/) |
+| 複数のノードにデータを複製・分割する | [Cluster](/akkaradb-native/ja/api/low-level/cluster/) |
 | 永続化と復旧の仕組みを知る | [低レベルアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/) |
 
-エンジンはメモリのみでも動き、永続化する場合は WAL、MemTable、SST、Manifest で現在の状態を管理します。履歴とロールバックにはオプションの VersionLog を使います。書き込み完了がクラッシュ後の復旧を保証する条件は、選んだ[耐久性設定](/akkaradb-native/ja/api/low-level/options/)で確認してください。
+エンジンはメモリだけでも動きます。永続化する構成では、現在の値を WAL、MemTable、SST、Manifest で管理します。履歴を残したり変更を巻き戻したりするには VersionLog を有効にします。書き込みが完了した時点で、クラッシュ後にどこまで復旧できるかは[耐久性の設定](/akkaradb-native/ja/api/low-level/options/)で決まります。
 
-型付き C++ クエリは通常のラムダで書けます。実験的な Clang リライターは、対応する式からインデックス境界を抽出し、BinPack のフィールドを直接読む処理を生成します。使える計画と制約は [Query](/akkaradb-native/ja/api/high-level/query/) にまとめています。
+クエリは普段の C++ のラムダで書けます。実験的な Clang リライターを使うと、対応する式からインデックスで探す範囲を見つけ、BinPack のフィールドを直接読むコードを生成できます。どんな式が対象になるかは [Query](/akkaradb-native/ja/api/high-level/query/) を参照してください。
 
 [Read the English overview](/akkaradb-native/)

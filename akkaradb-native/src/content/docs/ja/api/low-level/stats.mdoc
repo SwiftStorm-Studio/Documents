@@ -1,9 +1,9 @@
 ---
 title: 低レベル API の統計情報
-description: akkaradb::engine::EngineStats のメトリクスリファレンスです。
+description: EngineStats の値を読み、ストレージの動きや処理の滞りを調べるためのリファレンスです。
 ---
 
-`AkkEngine::stats()` は `akkaradb::engine::EngineStats` のスナップショットを返します。値はカウンタとサブシステムの瞬間状態で、デバッグ、運用ダッシュボード、ベンチマーク、統合テストの確認に使います。
+読み取りがどこで見つかったかを知りたいなら、まず `AkkEngine::stats()` を呼びます。`akkaradb::engine::EngineStats` が返り、回数やストレージのその時点の状態を確認できます。読み取りのヒット率は、たとえば次のように計算します。
 
 ```cpp
 const auto stats = db->stats();
@@ -14,148 +14,152 @@ const double readHitRate =
         : double(stats.getsMemtableHit + stats.getsSstHit) / double(stats.getsTotal);
 ```
 
+調整する前と後に値を取り、変化を比べると、どこで待っているのかを絞り込めます。
+
 ## 最上位フィールド
 
 | フィールド | 意味 |
 |---|---|
-| `currentSeq` | 読み取り可視性の上限です。`COMMIT_ORDER` では公開済みの位置です。`APPLIED` では未反映のシーケンスを含む場合があります。 |
-| `nodeId` | ローカルまたはクラスタ動作で使われる安定したノード ID です。 |
-| `putsTotal` | 最上位の put 呼び出し総数です。 |
-| `removesTotal` | 最上位の remove 呼び出し総数です。 |
-| `getsTotal` | 最上位の get 呼び出し総数です。 |
-| `getsMemtableHit` | MemTable から返せた読み取り数です。 |
-| `getsSstHit` | SST から返せた読み取り数です。 |
-| `getsMiss` | 有効な値が見つからなかった読み取り数です。 |
-| `existsTotal` | 存在確認の呼び出し総数です。 |
-| `scansTotal` | 範囲スキャンの呼び出し総数です。 |
-| `blobPutsTotal` | Blob ストレージへ回された書き込み数です。 |
+| `currentSeq` | 読み取りで見えるシーケンスの上限。`COMMIT_ORDER` では公開済みの位置です。`APPLIED` では割り当て済みでも未反映のシーケンスを含むことがあります。 |
+| `nodeId` | ローカルまたはクラスタの処理で使う、そのノードの固定 ID。 |
+| `putsTotal` | 値を書いた操作の総数。 |
+| `removesTotal` | 値を削除した操作の総数。 |
+| `getsTotal` | 読み取りの総数。 |
+| `getsMemtableHit` | MemTable で値が見つかった件数。 |
+| `getsSstHit` | SST で値が見つかった件数。 |
+| `getsMiss` | 有効な値が見つからなかった件数。 |
+| `existsTotal` | キーの存在を確認した回数。 |
+| `scansTotal` | 範囲をスキャンした回数。 |
+| `blobPutsTotal` | Blob として保存した書き込みの件数。 |
 
-`getsMemtableHit`、`getsSstHit`、`getsMiss` を `getsTotal` と比較すると、読み取り対象がメモリ上に多いのか、SST に落ちているのか、そもそも存在しないキーが多いのかを判断できます。
+`getsTotal` に対して `getsMemtableHit` が多ければ、多くの読み取りが MemTable で済んでいます。`getsSstHit` が多ければ SST、`getsMiss` が多ければ存在しないキーへの読み取りを調べます。
 
 ## 解決済み設定と書き込み制限
 
-`config` はプリセットや `AUTO` を解決した後の数値を返します。`writeDurability`、`readVisibility`、`sequenceAllocation`、`memtableFlushMode`、`walExecution`、`walSyncPolicy`、`walBackpressure`、`sstCompactionMode` を、各設定の列挙型に対応付けて確認できます。
+`config` の値は、プリセットや `AUTO` を適用したあとの数値です。たとえば `writeDurability` と `readVisibility` は、書き込みがどこまで待ち、読み取りにいつ見えるかを示します。`sequenceAllocation`、`memtableFlushMode`、`walExecution`、`walSyncPolicy`、`walBackpressure`、`sstCompactionMode` も、対応する列挙型と照らし合わせて読めます。
 
-`backpressure.blockedWrites`、`rejectedWrites`、`timedOutWrites` は、待機、即時拒否、タイムアウトの件数です。`memtableStalls` と `sstStalls` は制限に達した層を区別します。`waitMicrosTotal` と `waitMicrosMax` は累計・最大待機時間です。
+書き込みがどれだけ待ったかを知るには `backpressure` を見ます。`blockedWrites`、`rejectedWrites`、`timedOutWrites` で、待った件数、すぐに拒否した件数、待ち切れなかった件数を区別できます。`memtableStalls` と `sstStalls` は、どちらで上限に達したかを示します。`waitMicrosTotal` と `waitMicrosMax` は、待ち時間の合計と最長値です。
 
 ## MemTable 統計
 
 | フィールド | 意味 |
 |---|---|
-| `memtable.shardCount` | 現在の MemTable シャード数です。 |
-| `memtable.thresholdBytesPerShard` | シャードごとのフラッシュ閾値です。 |
-| `memtable.approxBytes` | MemTable が保持している概算バイト数です。 |
-| `memtable.putsApplied` | MemTable 内部へ適用された put 数です。 |
-| `memtable.removesApplied` | MemTable 内部へ適用された削除マーカー数です。 |
-| `memtable.flushesCompleted` | 完了した MemTable フラッシュ数です。 |
-| `memtable.bytesFlushed` | フラッシュで出力されたバイト数です。 |
-| `memtable.immutableTables` | 保持中のイミュータブル MemTable 数です。 |
-| `memtable.memorySnapshotCompactionsCompleted`、`memtable.memorySnapshotCompactionFailures` | メモリ専用スナップショット世代の統合の完了数と失敗数です。 |
-| `memtable.memorySnapshotCompactionPending`、`memtable.memorySnapshotCompactionLastFailureAtUs` | 統合待ちの有無と、最後の失敗の単調時計マイクロ秒です。 |
+| `memtable.shardCount` | 現在使っているシャード数。 |
+| `memtable.thresholdBytesPerShard` | 1 シャードでフラッシュを始めるバイト数のしきい値。 |
+| `memtable.approxBytes` | MemTable が保持するデータの概算バイト数。 |
+| `memtable.putsApplied` | MemTable に反映した書き込みの件数。 |
+| `memtable.removesApplied` | MemTable に反映した削除レコードの件数。 |
+| `memtable.flushesCompleted` | 完了したフラッシュの回数。 |
+| `memtable.bytesFlushed` | フラッシュで出力したバイト数。 |
+| `memtable.immutableTables` | 保持中の、書き込みを止めた MemTable の数。 |
+| `memtable.memorySnapshotCompactionsCompleted`、`memtable.memorySnapshotCompactionFailures` | メモリ専用のスナップショット世代の統合が完了した回数と失敗した回数。 |
+| `memtable.memorySnapshotCompactionPending`、`memtable.memorySnapshotCompactionLastFailureAtUs` | 統合が残っているかどうかと、最後に失敗した時点（単調時計のマイクロ秒）。 |
 
-`approxBytes` が `thresholdBytesPerShard * shardCount` に近づくほど、フラッシュ圧力が高い状態です。フラッシュ回数が多いのに 1 回あたりのバイト数が小さい場合は、閾値が小さすぎる可能性があります。
+`approxBytes` と `thresholdBytesPerShard * shardCount` を見比べ、どれくらいフラッシュのしきい値に近いかを見ます。フラッシュが多い割に一回あたりの出力が小さいなら、しきい値が低すぎる可能性があります。
 
 ## WAL 統計
 
 | フィールド | 意味 |
 |---|---|
-| `wal.enabled` | WAL が有効かどうかです。 |
-| `wal.shardCount` | 現在の WAL シャード数です。 |
-| `wal.entriesWritten` | WAL に書かれたエントリ数です。 |
-| `wal.bytesWritten` | WAL に書かれた総バイト数です。 |
-| `wal.batchesFlushed` | グループ化されてフラッシュされたバッチ数です。 |
-| `wal.syncsExecuted` | 物理同期の実行回数です。 |
-| `wal.segmentRotations` | WAL セグメントのローテーション回数です。 |
-| `wal.pendingEntries`、`wal.pendingBytes` | 非同期キューに残っている処理です。 |
-| `wal.inFlightBytes` | ワーカーがキューから取り出して処理中のバイト数です。 |
-| `wal.healthy`、`wal.asyncFailures` | WAL の正常性と非同期 I/O の失敗数です。 |
+| `wal.enabled` | WAL を使っているか。 |
+| `wal.shardCount` | 現在使っている WAL のシャード数。 |
+| `wal.entriesWritten` | WAL に書いたエントリ数。 |
+| `wal.bytesWritten` | WAL に書いた総バイト数。 |
+| `wal.batchesFlushed` | まとめてフラッシュしたバッチ数。 |
+| `wal.syncsExecuted` | ストレージに同期した回数。 |
+| `wal.segmentRotations` | 新しい WAL セグメントに切り替えた回数。 |
+| `wal.pendingEntries`、`wal.pendingBytes` | 非同期キューで処理を待っている件数とバイト数。 |
+| `wal.inFlightBytes` | ワーカーがキューから取り出し、処理しているバイト数。 |
+| `wal.healthy`、`wal.asyncFailures` | WAL が正常かどうかと、非同期 I/O が失敗した回数。 |
 
-`stats.config.walExecution` と `walSyncPolicy` を確認してから、バッチ数と同期回数を比較してください。非同期グループコミットは、応答境界が `SYNCED` の構成でも複数の変更を 1 回の同期にまとめます。WAL の非同期処理が失敗した後も `stats()` で障害を調べられます。
+バッチ数や同期回数を比べるときは、まず `stats.config.walExecution` と `walSyncPolicy` を確認します。非同期グループコミットでは `SYNCED` でも複数の変更を一回の同期にまとめます。WAL の非同期処理が失敗したあとも、`stats()` で状態を調べられます。
 
 ## SST 統計
 
 | フィールド | 意味 |
 |---|---|
-| `sst.enabled` | SST ストレージが有効かどうかです。 |
-| `sst.levels` | レベルごとのファイル数、バイト数、予算です。 |
-| `sst.fileCount` | SST ファイルの総数です。 |
-| `sst.bytes` | SST の総バイト数です。 |
-| `sst.l0FileCount` | Level 0 のファイル数です。 |
-| `sst.compactionPending` | 圧縮処理待ちがあるかどうかです。 |
-| `sst.compactionsCompleted` | 完了した圧縮処理数です。 |
-| `sst.filesCompacted` | 圧縮処理で消費されたファイル数です。 |
-| `sst.bytesCompactedIn` | 圧縮処理で読み込まれたバイト数です。 |
-| `sst.bytesCompactedOut` | 圧縮処理で書き出されたバイト数です。 |
-| `sst.l0Stalls` | L0 関連の停止イベント数です。 |
-| `sst.compactionFailures` | バックグラウンドコンパクションの失敗数です。 |
+| `sst.enabled` | SST を使っているか。 |
+| `sst.levels` | レベルごとのファイル数、バイト数、容量の目安。 |
+| `sst.fileCount` | SST ファイルの総数。 |
+| `sst.bytes` | SST の総バイト数。 |
+| `sst.l0FileCount` | L0 のファイル数。 |
+| `sst.compactionPending` | コンパクション待ちがあるか。 |
+| `sst.compactionsCompleted` | 完了したコンパクションの数。 |
+| `sst.filesCompacted` | コンパクションの入力に使ったファイル数。 |
+| `sst.bytesCompactedIn` | コンパクションで読み込んだバイト数。 |
+| `sst.bytesCompactedOut` | コンパクションで書き出したバイト数。 |
+| `sst.l0Stalls` | L0 で書き込みを待たせた回数。 |
+| `sst.compactionFailures` | バックグラウンドコンパクションの失敗数。 |
 
-`l0FileCount`、`compactionPending`、`l0Stalls` はまとめて見ます。継続的な書き込み中にこれらが上がり続ける場合、フラッシュ生成に対して圧縮処理が追いついていない可能性があります。
+書き込み中に `l0FileCount` が増え、`compactionPending` が続き、`l0Stalls` も増えるなら、フラッシュでできるファイルの数にコンパクションが追いついていない可能性があります。
 
-`sst.levels` の各要素は以下の形です。
+`sst.levels` にはレベルごとの情報が入ります。
 
 | フィールド | 意味 |
 |---|---|
-| `level` | LSM のレベル番号です。 |
-| `fileCount` | そのレベルのファイル数です。 |
-| `bytes` | そのレベルの保存バイト数です。 |
-| `budgetBytes` | そのレベルの目標サイズ予算です。 |
+| `level` | LSM のレベル番号。 |
+| `fileCount` | そのレベルのファイル数。 |
+| `bytes` | そのレベルの保存バイト数。 |
+| `budgetBytes` | そのレベルで使える容量の目安。 |
 
 ## Manifest 統計
 
-`manifest.hasCheckpoint` と `lastCheckpointSeq` は、復旧用チェックポイントの有無と位置です。`liveSstCount`、`deletedSstCount`、`sstSealCount` で SST の公開状態を調べられます。`sstBlobRefsComplete` は、公開済み SST の Blob 参照メタデータがすべてそろっているかを示し、`sstReferencedBlobCount` は参照数を示します。
+`manifest.hasCheckpoint` と `lastCheckpointSeq` で、復旧チェックポイントがあるか、どこまで進んだかを確認します。`liveSstCount`、`deletedSstCount`、`sstSealCount` からは SST の公開状態が分かります。
+
+Blob を調べる場合、`sstBlobRefsComplete` は公開済み SST の参照情報がそろっているかを、`sstReferencedBlobCount` は SST が参照する Blob の数を示します。
 
 ## Blob 統計
 
 | フィールド | 意味 |
 |---|---|
-| `blob.enabled` | Blob ストレージが有効かどうかです。 |
-| `blob.thresholdBytes` | Blob 化される値サイズの閾値です。 |
-| `blob.blobsWritten` | 書き込まれた Blob 数です。 |
-| `blob.bytesUncompressed` | 圧縮前のペイロード総バイト数です。 |
-| `blob.bytesOnDisk` | ディスク上の Blob バイト数です。 |
-| `blob.blobsDeleted` | 削除された Blob 数です。 |
-| `blob.gcCycles` | Blob GC の実行回数です。 |
+| `blob.enabled` | Blob ストレージを使っているか。 |
+| `blob.thresholdBytes` | 値を Blob に切り替えるしきい値。 |
+| `blob.blobsWritten` | 書き込んだ Blob の数。 |
+| `blob.bytesUncompressed` | 圧縮前のデータの総バイト数。 |
+| `blob.bytesOnDisk` | ディスク上の Blob のバイト数。 |
+| `blob.blobsDeleted` | 削除した Blob の数。 |
+| `blob.gcCycles` | Blob の回収を実行した回数。 |
 
-圧縮を有効にしている場合は `bytesUncompressed` と `bytesOnDisk` を比較します。`gcCycles` が増えているのに `blobsDeleted` が増えない場合、GC は走っているものの回収対象が少ない状態です。
+圧縮が有効なら、`bytesUncompressed` と `bytesOnDisk` を比べて保存時のサイズを確認します。`gcCycles` が増えても `blobsDeleted` が増えない場合、回収処理は動いていても、対象になる Blob が少ないことがあります。
 
 ## バージョン履歴統計
 
 | フィールド | 意味 |
 |---|---|
-| `vlog.enabled` | バージョン履歴が有効かどうかです。 |
-| `vlog.syncMode` | バージョン履歴ログの同期モードの数値表現です。 |
-| `vlog.groupN` | エントリ数によるグループ化閾値です。 |
-| `vlog.groupMicros` | 時間によるグループ化閾値です。 |
-| `vlog.groupBytes` | バイト数によるグループ化閾値です。 |
-| `vlog.asyncMaxPendingBytes` | 非同期書き込みの未処理バイト上限です。 |
-| `vlog.indexedKeys` | 履歴がインデックスされたキー数です。 |
-| `vlog.indexedEntries` | 履歴エントリの総数です。 |
-| `vlog.rollbackEntries` | ロールバック操作で生成されたエントリ数です。 |
-| `vlog.pendingWrites` | まだフラッシュされていない履歴書き込み数です。 |
-| `vlog.pendingBytes` | まだフラッシュされていない履歴ログのバイト数です。 |
-| `vlog.durableBytes` | 既知のセグメントに書き込まれたバイト数です。非同期実行の復旧境界は `.akvtail` または検証済みの先頭範囲で決まります。 |
-| `vlog.flushThreadRunning` | 非同期フラッシュスレッドが動作中かどうかです。 |
-| `vlog.recoveryDurationMicros` | 直近 recovery の所要時間です。 |
-| `vlog.recoveredSegmentCount` | 直近 recovery で走査した segment 数です。 |
-| `vlog.recoveredEntryCount` | 直近 recovery で受け入れた entry 数です。 |
-| `vlog.segmentCount` | 現在の VersionLog segment 数です。 |
-| `vlog.activeSegmentBytes` | active segment のバイト数です。 |
-| `vlog.sidecarFallbackCount` | sidecar 欠損や失敗により segment scan へ fallback した回数です。 |
-| `vlog.sidecarRebuildFailures` | 派生 sidecar index の再構築失敗回数です。 |
-| `vlog.retentionPrunedSegments` | retention により削除された closed segment 数です。 |
-| `vlog.retentionBaseEntriesWritten` | retention pruning 前に書かれた synthetic base entry 数です。 |
-| `vlog.parallelLaneCount` | 有効な parallel writer lane 数です。 |
-| `vlog.parallelPendingWrites` | parallel lane 全体の未処理 write 数です。 |
-| `vlog.parallelPendingBytes` | parallel lane 全体の未処理バイト数です。 |
-| `vlog.parallelQueueRejects` | pending queue budget 超過で拒否された write 数です。 |
+| `vlog.enabled` | バージョン履歴を取っているか。 |
+| `vlog.syncMode` | 履歴ログの同期方式を表す数値。 |
+| `vlog.groupN` | 処理をまとめるときのエントリ数のしきい値。 |
+| `vlog.groupMicros` | 処理をまとめるために待つ時間の上限。 |
+| `vlog.groupBytes` | 処理をまとめるときのバイト数のしきい値。 |
+| `vlog.asyncMaxPendingBytes` | 非同期キューの処理待ちデータに使えるバイト数の上限。 |
+| `vlog.indexedKeys` | 履歴の索引に載っているキーの数。 |
+| `vlog.indexedEntries` | 履歴の索引に載っているエントリの数。 |
+| `vlog.rollbackEntries` | ロールバックで追加した履歴の数。 |
+| `vlog.pendingWrites` | まだフラッシュしていない履歴の書き込み件数。 |
+| `vlog.pendingBytes` | まだフラッシュしていない履歴ログのバイト数。 |
+| `vlog.durableBytes` | セグメントに書き込まれたと分かっているバイト数。非同期実行では、復旧できる範囲は `.akvtail` または検証できた先頭部分で決まります。 |
+| `vlog.flushThreadRunning` | 非同期フラッシュのスレッドが動いているか。 |
+| `vlog.recoveryDurationMicros` | 直近の復旧にかかった時間（µs）。 |
+| `vlog.recoveredSegmentCount` | 直近の復旧で調べたセグメント数。 |
+| `vlog.recoveredEntryCount` | 直近の復旧で採用したエントリ数。 |
+| `vlog.segmentCount` | 現在の VersionLog セグメント数。 |
+| `vlog.activeSegmentBytes` | 現在書き込んでいるセグメントのバイト数。 |
+| `vlog.sidecarFallbackCount` | サイドカーの欠落やエラーで、元のセグメントを走査した回数。 |
+| `vlog.sidecarRebuildFailures` | サイドカーの索引を作り直せなかった回数。 |
+| `vlog.retentionPrunedSegments` | 保持設定に従って削除した、書き込み済みのセグメント数。 |
+| `vlog.retentionBaseEntriesWritten` | 古いセグメントを削除する前に、保持開始時点の状態を残すために書いたエントリ数。 |
+| `vlog.parallelLaneCount` | 有効な並列書き込みレーンの数。 |
+| `vlog.parallelPendingWrites` | 全レーンで処理を待っている書き込みの件数。 |
+| `vlog.parallelPendingBytes` | 全レーンで処理を待っている書き込みのバイト数。 |
+| `vlog.parallelQueueRejects` | 並列キューの容量を超えて拒否した書き込みの件数。 |
 
-`pendingBytes`、`parallelPendingBytes`、`asyncMaxPendingBytes` はバックプレッシャーの兆候を見るために使います。`rollbackEntries` はロールバック API を使った場合だけ増えるのが自然です。
+キューの余裕は `pendingBytes`、`parallelPendingBytes`、`asyncMaxPendingBytes` を見比べます。`rollbackEntries` は、実行したロールバックと照らし合わせて確認します。
 
-これらの値と書き込み経路、ファイル永続化の関係は [VersionLog のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/version-log/) に分けています。本番での読み方と保守ツールは [VersionLog の運用](/akkaradb-native/ja/api/low-level/version-log/operations/) を参照してください。
+書き込みや永続化の流れは [VersionLog のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/version-log/) で確認できます。運用中に何を見て、ツールをどう使うかは [VersionLog の運用](/akkaradb-native/ja/api/low-level/version-log/operations/) を参照してください。
 
 ## API 統計
 
-`stats.api` は API サーバーコンポーネントを有効化した場合に意味を持ちます。
+API サーバーを使っている場合は `stats.api` で接続数、リクエスト、待ち行列などを確認できます。
 
 | グループ | フィールド |
 |---|---|
@@ -170,15 +174,15 @@ const double readHitRate =
 | gRPC 状態 | `grpcEnabled`, `grpcTlsEnabled`, `grpcPort`, `grpcWorkerThreads`, `grpcCompletionQueues`, `grpcMinPollers`, `grpcMaxPollers`, `grpcMaxConcurrentStreams`, `grpcResourceQuotaBytes` |
 | gRPC 通信量 | `grpcRequestsTotal`, `grpcResponsesTotal`, `grpcActiveRequests`, `grpcErrorsTotal`, `grpcBatchPutItemsTotal`, `grpcBatchGetItemsTotal` |
 
-API 統計は、通信境界を含むテストやサービス運用で役立ちます。`api.enabled` が false の組み込み用途では無視して構いません。
+組み込み用途で `api.enabled` が `false` なら、サーバーの通信に関する項目は読み飛ばせます。
 
 ## 実用的な確認ポイント
 
-| 見たいこと | 見るフィールド |
+| 知りたいこと | 確認する値 |
 |---|---|
-| 読取経路の状態 | `getsMemtableHit + getsSstHit` が `getsTotal` の大半を説明できるか。 |
-| フラッシュ圧力 | `memtable.approxBytes` が閾値に近く、フラッシュが頻発していないか。 |
-| 圧縮処理の遅れ | `sst.l0FileCount`, `sst.compactionPending`, `sst.l0Stalls` が増え続けていないか。 |
-| WAL のグループ化 | 非同期モードで `batchesFlushed` が `entriesWritten` より十分少ないか。 |
-| Blob の膨張 | `blob.bytesOnDisk` が実データ量より過剰に増えていないか。 |
-| 履歴ログの滞留 | `vlog.pendingBytes` が `vlog.asyncMaxPendingBytes` に近づいていないか。 |
+| 読み取りはどこで見つかるか | `getsMemtableHit` と `getsSstHit` を `getsTotal` と比べます。見つからなかった回数は `getsMiss` です。 |
+| フラッシュが多すぎないか | `memtable.approxBytes` がしきい値に近い状態で、`memtable.flushesCompleted` がどれくらい増えるかを見ます。 |
+| コンパクションが追いついているか | `sst.l0FileCount` と `sst.compactionPending` を見ます。`sst.l0Stalls` が増えていれば、L0 で書き込みが待たされています。 |
+| 非同期 WAL で書き込みをまとめられているか | `batchesFlushed` と `entriesWritten` を比べ、一回のフラッシュにどれくらい入るかを見ます。 |
+| Blob を格納するディスクの使用量は増えているか | `blob.bytesOnDisk` の推移を実データの量と比べます。 |
+| 履歴ログのキューが詰まりそうか | `vlog.pendingBytes` が `vlog.asyncMaxPendingBytes` に近づいていないか確認します。 |

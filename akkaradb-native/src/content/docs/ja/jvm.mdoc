@@ -1,9 +1,9 @@
 ---
 title: Kotlin/JVM 連携
-description: Kotlin/JVM から組み込みの JNI エンジンまたはリモート API クライアントを使う。
+description: Kotlin/JVM アプリに AkkaraDB を組み込む方法と、起動済みの API サーバーに接続する方法。
 ---
 
-[AkkaraDB JVM のソース](https://github.com/SwiftStorm-Studio/AkkaraDB-jvm)は Java 17 のツールチェーンでビルドします。用途に応じて入口が分かれます。
+まず、データベースをどこで動かすか決めます。同じ JVM に組み込むなら JNI、すでに別プロセスで動いているならリモートクライアントを使います。
 
 | 用途 | 入口 |
 |---|---|
@@ -11,39 +11,39 @@ description: Kotlin/JVM から組み込みの JNI エンジンまたはリモー
 | Kotlin のデータクラスをローカルに保存する | JNI 経由の `AkkaraDB.open(...)` と `table<T, ID>(...)` |
 | 起動済みの API サーバーに接続する | `HttpAkkEngine`、`TcpAkkEngine`、`GrpcAkkEngine` |
 
-リモートクライアントはサーバーの[通信 API](/akkaradb-native/ja/api/low-level/api-server/)を使います。以下の JNI の配置手順は、JVM 内に組み込む場合と、JVM から Native の API サーバーを起動する場合に使います。
+JNI の配置手順は、JVM にエンジンを組み込むときや、JVM から Native の API サーバーを起動するときに使います。起動済みのサーバーに接続したい方は、[API サーバー](/akkaradb-native/ja/api/low-level/api-server/)の通信方式を確認して、このページの HTTP の例へ進んでください。
 
 ## JVM モジュールをビルドする
 
-ライブラリのアーティファクトは `dev.swiftstorm:akkara-engine` です。ソースからビルドする場合は、`akkaradb-native` と `akkaradb-jvm` を同じ親ディレクトリに配置します。JVM のビルドは `../akkaradb-native/akkara/akkserver/proto/` の gRPC 定義を参照します。
+ライブラリの Maven 座標は `dev.swiftstorm:akkara-engine` です。[AkkaraDB JVM のソース](https://github.com/SwiftStorm-Studio/AkkaraDB-jvm)からビルドするには、Java 17 のツールチェーンを用意します。`akkaradb-native` と `akkaradb-jvm` は同じ親ディレクトリに置いてください。Gradle は隣の Native リポジトリにある `../akkaradb-native/akkara/akkserver/proto/` から gRPC の定義を読みます。
 
 ```powershell
 .\gradlew.bat :akkara-engine:jar
 ```
 
-JVM アーティファクトのバージョンには、利用するビルドまたはリポジトリの指定を使います。JVM のアーティファクトバージョン、Native のリリースバージョン、JNI ABI はそれぞれ別の識別子です。
+JVM ライブラリのバージョンは、利用するビルドや Maven リポジトリで確認してください。Native のリリース番号や JNI ABI の番号とは別に管理されます。
 
 ## Native と JNI の DLL を読み込む
 
-現行の JVM ローダーはバージョン付きの Windows DLL を読み込みます。`akkara.native.dir` の指定を省略した場合は、互換性のあるリリースを探し、ユーザーの `.akkaradb/native/<release>/windows-x86_64/` にライブラリをキャッシュします。
+現行の JVM ローダーが扱うのは、ファイル名にバージョンが入った Windows DLL です。`akkara.native.dir` を指定しなければ、互換性のあるリリースを探して、ユーザーの `.akkaradb/native/<release>/windows-x86_64/` に DLL をキャッシュします。
 
-ローカルのビルド成果物を使う場合は [Native のビルド](/akkaradb-native/ja/build-and-install/)で `AKKARADB_BUILD_JNI` を有効にし、`akkaradb_jni_dist` をビルドします。Windows ではビルドディレクトリの `bin/` に Native と JNI の DLL が揃います。そのディレクトリを JVM に指定するか、2枚を同じ専用ディレクトリにコピーしてそのパスを指定します。
+手元でビルドする場合は [Native のビルド](/akkaradb-native/ja/build-and-install/)で `AKKARADB_BUILD_JNI` を有効にし、`akkaradb_jni_dist` をビルドします。Windows ではビルド先の `bin/` にエンジン本体と JNI の DLL がそろいます。`akkara.native.dir` には、この `bin/` か、2枚を一緒にコピーした先を指定します。
 
 ```text
 -Dakkara.native.dir=C:\path\to\native-build\bin
 ```
 
-たとえば互換ライン `126.1` と JNI ABI `1` に対応するファイル名は `akkaradb-jni-126.1.1-alpha.1+jni.1.dll` です。同じ Native ビルドでリンクされたエンジンのファイル名は `akkaradb-native-126.1.1-alpha.1.dll` です。対応する2枚を元のファイル名のまま配置してください。ローダーは JNI の互換ラインと ABI、および Native のメジャー世代を確認します。JNI バイナリがロードするエンジンのファイル名は、リンク時のバージョン付きの名前です。
+DLL にも相方がいます。たとえば互換ライン `126.1`、JNI ABI `1` の `akkaradb-jni-126.1.1-alpha.1+jni.1.dll` なら、同じビルドの `akkaradb-native-126.1.1-alpha.1.dll` と組にします。JNI はリンク時に決まったファイル名で相方を探すので、名前はそのままにしてください。ローダーは JNI の互換ラインと ABI、Native のメジャー世代を照合します。
 
 JVM から Native の API サーバーを起動する場合は、API コアと選択した通信方式の DLL も用意します。
 
 ### 現行ソース同士の組み込み互換性
 
-現行の JVM ソースはオプション形式 `5` を送ります。現行の Native JNI ソースが受け付けるのは形式 `1` です。この組み合わせでは、DLL 名と JNI の互換メタデータが揃っていても、組み込みの `open()` が `Unsupported AkkaraDB options payload version` で失敗します。オプション形式のバージョンと、DLL 名の JNI ABI は別の照合項目です。
+現行ソース同士を組み合わせると、組み込みの `open()` が `Unsupported AkkaraDB options payload version` で失敗します。JVM はオプション形式 `5` を送り、Native JNI は形式 `1` を受け付けます。DLL 名と JNI ABI の照合に通っても、オプション形式の照合は別に行われます。
 
 ## 型付き API の使用例
 
-オプション形式が一致する JVM と JNI の組み合わせでのコード例です。入れ子の `use` ブロックで、データベースより先にテーブルを閉じます。
+オプション形式が一致する JVM と JNI を使った例です。`use` を入れ子にして、テーブルを閉じてからデータベースを閉じます。
 
 ```kotlin
 import dev.swiftstorm.akkaradb.engine.AkkaraDB
@@ -60,14 +60,13 @@ fun main() {
 }
 ```
 
-バイト列には `AkkEngine.put(ByteArray, ByteArray)` と `getBytes` を使います。direct 用の API には direct な `ByteBuffer` を渡します。`getView` や `getViewDirect` のバッファーは、返されたビューの `use` ブロック内で消費します。ネイティブビューや走査カーソルはエンジンより先に閉じてください。
+バイト列をそのまま扱うなら `AkkEngine.put(ByteArray, ByteArray)` と `getBytes` を使います。`putDirect` などには direct `ByteBuffer` を渡します。`getView` や `getViewDirect` で受け取ったバッファーは、ビューを開いている `use` ブロックの中で読み取ってください。ネイティブビューや走査カーソルは、エンジンを閉じる前に閉じます。
 
-互換性のあるローカル DLL に対して JVM モジュールのテストを実行する場合は、`:akkara-engine:test` に Gradle プロパティ `-PjniLibDir=<directory>` を渡します。
-テストレポートで実行件数とスキップ件数を確認してください。一部の組み込み統合テストは固定の JNI ライブラリ名を探すため、リリース接尾辞が異なるローカルビルドではスキップされることがあります。
+互換性のある手元の DLL で試すには、`:akkara-engine:test` に `-PjniLibDir=<directory>` を渡します。実行後は、テストレポートで実行件数とスキップ件数を確認してください。一部の組み込みテストは決まった名前の JNI DLL を探すため、リリースの接尾辞が違うとスキップされることがあります。
 
 ## HTTP で接続する
 
-[Native の HTTP バックエンド](/akkaradb-native/ja/api/low-level/api-server/usage/)が `127.0.0.1:7070` で待ち受けていれば、JVM クライアントは JNI のロードなしで HTTP 経由の読み書きができます。
+[Native の HTTP サーバー](/akkaradb-native/ja/api/low-level/api-server/usage/)を `127.0.0.1:7070` で起動してから、次の例を実行します。この経路では、JVM クライアントが HTTP で読み書きし、JNI は読み込みません。
 
 ```kotlin
 import dev.swiftstorm.akkaradb.engine.HttpAkkEngine

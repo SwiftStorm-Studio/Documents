@@ -1,17 +1,19 @@
 ---
 title: はじめに
-description: AkkaraDB Native をビルドし、インデックス付きの型付き C++ テーブルを作成します。
+description: C++ の構造体を一行保存し、主キーと二次インデックスで読み出します。
 ---
 
-アプリケーションのデータを C++ 構造体として扱う場合は、`AkkaraDB` と `PackedTable` を使います。テーブルが BinPack で行をエンコードし、主キー、走査、二次インデックスを管理します。
+まずは Alice のデータを一件保存して、読み出しましょう。今日のデータセンターは端末一台、利用者は一人です。
+
+データベースを開くのは `AkkaraDB`、構造体を行として扱うのは `PackedTable` の役目です。行は BinPack で保存され、主キーで引いたり、テーブルを順に読んだりできます。今回はメールアドレスでも引けるように、二次インデックスを追加します。
 
 ## ライブラリをビルドする
 
-Native のソースチェックアウトから、環境に合わせて C++ 用のビルドを構成します。ツールチェーン、ビルドコマンド、SDK の使い方は[ビルドとインストール](/akkaradb-native/ja/build-and-install/)を参照してください。インストール済み SDK を使う場合は、アプリケーションの CMake ターゲットに `AkkaraDB::akkaradb` をリンクします。
+[ビルドとインストール](/akkaradb-native/ja/build-and-install/)の手順で、使っている OS 向けに C++ SDK を用意します。SDK があれば、アプリの CMake ターゲットに `AkkaraDB::akkaradb` をリンクして先に進めます。
 
 ## 型付きの行を書き込み、読み取る
 
-`table` に渡すメンバーポインターで主キーを選びます。以下の集成体では、既定の Boost.PFR によるフィールド検出を使います。二次インデックスは、検索対象の行を書き込む前に登録します。
+`table` に渡す `&User::id` が主キーの指定で、`users` がテーブル名です。この `struct` は Boost.PFR がフィールドを見つけるので、そのまま渡せます。`email` の二次インデックスは、検索したい行を入れる前に `indexed<&User::email>()` で登録します。
 
 ```cpp
 #include "akkaradb/AkkaraDB.hpp"
@@ -51,9 +53,9 @@ int main() {
 }
 ```
 
-`put()` は主キーを使って行を追加または置換します。`get()` と `findBy()` の戻り値は `std::optional<User>` です。走査カーソルは内側のスコープで破棄してから、データベースを閉じます。
+`put()` は、同じ主キーの行があれば置き換え、なければ追加します。`get()` と `findBy()` は `std::optional<User>` を返します。行が見つかったときだけ、上の `if` の中に入ります。`scanAll()` のカーソルは内側のブロックで破棄し、そのあとでデータベースを閉じます。
 
-`open(path)` は `StartupMode::NORMAL` を使います。WAL、VersionLog、ストレージの設定は[起動モード](/akkaradb-native/ja/api/high-level/akkaradb/)を参照してください。テーブル名と BinPack のフィールド配置は保存データの契約に含まれます。変更前に[互換性と移行](/akkaradb-native/ja/api/high-level/binpack/)を確認してください。
+`open(path)` の既定は `StartupMode::NORMAL` です。WAL や VersionLog の設定を選ぶときは[起動モード](/akkaradb-native/ja/api/high-level/akkaradb/)を参照してください。テーブル名と BinPack に保存するフィールドの並びは、あとからデータを読むときにも使います。変える前に[互換性と移行](/akkaradb-native/ja/api/high-level/binpack/)を確認してください。
 
 ## 次に読むもの
 

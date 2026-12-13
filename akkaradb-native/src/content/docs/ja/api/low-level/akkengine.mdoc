@@ -1,19 +1,17 @@
 ---
 title: AkkEngine
-description: Native のバイト指向ストレージエンジン API の概要。
+description: バイト列のキーと値を扱う Native API の入口です。
 ---
 
-`akkaradb::engine::AkkEngine` は、バイト指向のキー/値エンジンを直接扱う API です。キーと値は `std::span<const uint8_t>` として渡され、スキーマ、テーブルレイアウト、値のエンコード、キーの命名は呼び出し側が管理します。
+キーと値を自分でバイト列にするなら、`akkaradb::engine::AkkEngine` が入口です。どちらも `std::span<const uint8_t>` で渡します。キーの名前や値の形式は呼び出し側で決めます。エンジンにとっては、顧客番号も昨日の昼食も同じバイト列です。
 
-バイナリのキーレイアウト、耐久性オプション、走査、VersionLog の挙動、Blob ストレージ、ストレージエンジン内部を直接制御したい場合に使います。
+下の「使い方」の例で、まずは開く、書く、読む、閉じるを一度通してみてください。C++ の構造体をそのままテーブルとして扱いたい場合は、高レベルの `AkkaraDB` と `PackedTable` が向いています。
 
 ## ページ
 
-| ページ | 内容 |
+| ページ | 確認できること |
 |---|---|
-| [使い方](/akkaradb-native/ja/api/low-level/akkengine/usage/) | エンジンの open、バイトの読み書き、トランザクション、範囲走査、履歴、Blob、統計情報、安全な close。 |
-| [アーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/akkengine/) | 書き込み経路、読み取り経路、ストレージ構成要素、寿命、耐久性の境界。 |
-| [設定オプション](/akkaradb-native/ja/api/low-level/options/) | `AkkEngineOptions` の全体像。 |
-| [統計情報](/akkaradb-native/ja/api/low-level/stats/) | 実行時カウンターと読み取り方。 |
-
-C++ struct を typed に保存したい場合は、高レベルの `AkkaraDB` / `PackedTable` API が向いています。
+| [使い方](/akkaradb-native/ja/api/low-level/akkengine/usage/) | 開き方、読み書き、トランザクション、範囲スキャン、履歴、Blob、統計、閉じ方 |
+| [アーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/akkengine/) | 読み書きに関わる部品、データの寿命、同期を待つ範囲 |
+| [設定オプション](/akkaradb-native/ja/api/low-level/options/) | `AkkEngineOptions` の設定と既定値 |
+| [統計情報](/akkaradb-native/ja/api/low-level/stats/) | 実行時のカウンターと見るべき箇所 |

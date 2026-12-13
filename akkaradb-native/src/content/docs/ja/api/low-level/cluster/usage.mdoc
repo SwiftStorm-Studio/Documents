@@ -1,50 +1,58 @@
 ---
 title: Cluster の使い方
-description: ノードの識別情報、配置、レプリケーションの通信方式を設定して起動します。
+description: ノード ID、データの配置、レプリケーションの通信方式を決めて Cluster を起動します。
 ---
 
-`components.clusterEnabled` を有効にすると、エンジンはオプションの Cluster ランタイムを読み込みます。Native ライブラリに対応した Cluster バックエンドを隣に置くか、`cluster.runtimeBackendPath` で指定します。整合性、ルーティング、復旧については [Cluster アーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/cluster/) を参照してください。
+Cluster を使うには、`components.clusterEnabled` を有効にします。対応する Cluster バックエンドを Native ライブラリと同じ場所に置くか、`cluster.runtimeBackendPath` で指定してください。整合性、ルーティング、復旧の仕組みは [Cluster アーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/cluster/) を参照してください。
 
 ## 配置と整合性を選ぶ
 
 | 配置 | 構成 |
 |---|---|
 | `STANDALONE` | レプリケーションが不要な場合にローカルエンジンを使います。 |
-| `MIRROR` | すべてのデータ保持ノードがデータセットを保持します。非 Raft では構成で指定した固定 Primary を使います。データの合意形成には `RAFT_QUORUM` を選びます。 |
-| `PARTITIONED` | 選択した保持ノードにキーの完全なコピーを置きます。`PartitionOptions` でレプリカ数と論理パーティション数を指定します。データ Raft では、論理パーティションごとのグループと配置管理用グループを使います。 |
-| `STRIPE` | データとパリティのシャード数、メタデータの投票ノードを指定します。データノードと専用メタデータ参加ノードの `stripeMetadataPort` に、それぞれ異なるエンドポイントを割り当てます。 |
+| `MIRROR` | データを保持する全ノードに、同じデータセットを置きます。非 Raft では構成で Primary を固定します。データの合意形成には `RAFT_QUORUM` を選びます。 |
+| `PARTITIONED` | キーと値の完全なコピーを、選ばれたノードに置きます。レプリカ数と論理パーティション数は `PartitionOptions` で決めます。データ Raft では、論理パーティションごとのグループに加えて、配置を管理するグループを使います。 |
+| `STRIPE` | データシャードとパリティシャードの数、メタデータの投票ノードを決めます。データノードと専用のメタデータ参加ノードには、`stripeMetadataPort` でそれぞれ異なるエンドポイントを割り当てます。 |
 
-`PRIMARY_ACK`、`ASYNC`、`RAFT_QUORUM` はデータの書き込み ACK の意味を決めます。STRIPE のメタデータは専用の Raft quorum を使います。公開の `RaidOptions` プリセットは配置とポリシーの設定に正規化されます。RAID.1 は WAL 付きの固定 Primary MIRROR、RAID.0、RAID.5、RAID.6、RAID.10 は STRIPE の配置です。
+`PRIMARY_ACK`、`ASYNC`、`RAFT_QUORUM` で、データの書き込みをどの時点で確認するかが決まります。STRIPE では、メタデータに専用の Raft quorum を使います。`RaidOptions` の各プリセットは、次の配置とポリシーの組み合わせに展開されます。RAID.1 は WAL を使う固定 Primary MIRROR です。RAID.0、RAID.5、RAID.6、RAID.10 は STRIPE で配置します。
 
 | プリセット | 配置 | 要件と制約 |
 |---|---|---|
 | RAID.0 | STRIPE のデータシャード `k` 個、パリティなし | データシャードは最低 2 個です。読み取りにはすべての論理シャードが必要です。 |
-| RAID.1 | 固定 Primary MIRROR | データ保持ノードが最低 2 台、WAL が必要です。live の Replica の耐久化 ACK を待ちます。劣化状態では、Primary のローカル耐久化だけで書き込みが成功する場合があります。 |
-| RAID.5 | データシャード `k` 個とパリティ 1 個 | データシャードは最低 2 個、データ保持ノードは最低 3 台です。権限と残りのシャードが揃えば、シャードを 1 個失っても読み取れます。 |
-| RAID.6 | データシャード `k` 個とパリティ 2 個 | データシャードは最低 2 個、データ保持ノードは最低 4 台です。権限と残りのシャードが揃えば、シャードを 2 個失っても読み取れます。 |
+| RAID.1 | 固定 Primary MIRROR | データを置くノードが最低 2 台と、WAL が必要です。live 状態にある Replica からの耐久化 ACK を待ちます。縮退時は、Primary での永続化だけで書き込みが成功する場合があります。 |
+| RAID.5 | データシャード `k` 個とパリティ 1 個 | データシャードは最低 2 個、データを置くノードは最低 3 台です。権限と残りのシャードが揃えば、シャードを 1 個失っても読み取れます。 |
+| RAID.6 | データシャード `k` 個とパリティ 2 個 | データシャードは最低 2 個、データを置くノードは最低 4 台です。権限と残りのシャードが揃えば、シャードを 2 個失っても読み取れます。 |
 | RAID.10 | 論理データシャードごとに 2 コピー | 最低 2 組のペアを使います。各ペアで少なくとも一方が必要です。失ってよいノード数はどのコピーを失うかに依存します。 |
 
-呼び出し側が許容したい障害に合わせて ACK ステージを選びます。`AckPolicyMode::NONE` または `WriteConsistency::LOCAL` はローカル完了で戻ります。レガシーの `AckPolicyMode::QUORUM` は Replica の必要数を明示し、`WriteConsistency::ALL_CONFIGURED` は構成上の全対象を待ちます。各 ACK にストレージの同期が必要なら `AckStage::DURABLE` を選びます。`AckTimeoutAction::FAIL_WRITE` のエラーは必要な確認境界に到達できなかったことを示します。操作結果とリクエスト情報から対応を判断します。
+どの障害まで考慮するかに合わせて、ACK の条件を選びます。`AckPolicyMode::NONE` と `WriteConsistency::LOCAL` は、ローカルで処理が完了した時点で戻ります。従来の `AckPolicyMode::QUORUM` では必要な Replica の台数を指定し、`WriteConsistency::ALL_CONFIGURED` では構成内の全対象を待ちます。ストレージへの同期まで確認するなら `AckStage::DURABLE` を選びます。`AckTimeoutAction::FAIL_WRITE` のエラーは、指定した条件を確認できなかったことを示します。操作の結果とリクエスト情報を見て、再試行するか判断してください。
 
 | 目的 | 非 Raft の設定 |
 |---|---|
-| ローカルポリシーの完了まで待つ | `WriteConsistency::LOCAL`、またはレガシーの `AckPolicyMode::NONE`。 |
-| Replica がレコードを適用するまで待つ | レガシーの `AckPolicyMode::ALL_TARGETS` と `AckStage::APPLIED`。オフラインのノードを含む構成済みの全対象を要求する場合は `ALL_CONFIGURED`。 |
-| Replica 1 台が耐久化するまで待つ | `WriteConsistency::ONE_REPLICA` と `AckStage::DURABLE`。レガシー設定なら `AckPolicyMode::QUORUM`、`quorum = 1`、`AckStage::DURABLE`。 |
+| ローカルでの完了まで待つ | `WriteConsistency::LOCAL`、または従来の `AckPolicyMode::NONE`。 |
+| Replica がレコードを適用するまで待つ | 従来の `AckPolicyMode::ALL_TARGETS` と `AckStage::APPLIED`。オフラインを含め、構成に載っている全対象を待つ場合は `ALL_CONFIGURED`。 |
+| Replica 1 台での永続化まで待つ | `WriteConsistency::ONE_REPLICA` と `AckStage::DURABLE`。従来の設定なら `AckPolicyMode::QUORUM`、`quorum = 1`、`AckStage::DURABLE`。 |
 
-PARTITIONED または STRIPE の各ノードには、同じ非ゼロの `cluster.runtime.clusterGroupId` を明示します。PARTITIONED のデータ Raft では、ノードごとの `partitionReplBasePort` から連続する `partitionCount + 1` 個のポートを確保し、他のエンドポイントとの重複を避けます。`hostId` と `siteId` は物理的な障害ドメインに合わせます。`FaultDomainOptions` では、異なるホスト・サイトの最小数や、1 サイト喪失後の quorum 存続を要求できます。`config.availability()` は構成上の配置を、`stats().cluster` は実行時の観測値を示します。
+PARTITIONED と STRIPE では、全ノードの `cluster.runtime.clusterGroupId` に同じ非ゼロの値を指定します。PARTITIONED でデータ Raft を使う場合は、ノードごとの `partitionReplBasePort` から連続する `partitionCount + 1` 個のポートを確保してください。他のエンドポイントとの重複も確認します。
+
+`hostId` と `siteId` は、同時に止まり得る物理ホストやサイトに合わせます。`FaultDomainOptions` でホストやサイトを何か所以上に分けるか、1 サイトを失っても quorum を維持するかを指定できます。`config.availability()` で構成上の配置を確認し、起動後の状態は `stats().cluster` で見ます。
 
 ## ノード ID とメンバー構成を用意する
 
-プロセスごとに専用の `dataDir` が必要です。既定の `node.id` は、非ゼロの Native `uint64_t` を格納するバイナリファイルです。新しいローカルストアでは、ファイルがなければ ID を生成します。新規 Cluster では、起動前に ID を用意するか、自動生成された ID を使ってメンバー構成を作成します。ID はストアと一緒に保持し、各ノードのローカル ID を構成のメンバーと一致させます。
+プロセスごとに `dataDir` を用意します。既定では `node.id` に、非ゼロの Native `uint64_t` をバイナリで保存します。新しいローカルストアにファイルがなければ、エンジンが ID を生成します。
 
-`ClusterConfig` を一度だけ作り、`ClusterConfig::save(path, config)` を使って同じ構成を各ノードへ保存します。新しく構成を作ると、通常はランダムな 128 ビットの Cluster ID が付きます。アドレスが一致していても、各ノードで別々に構成を作ると異なる Cluster になります。`AkkEngine` は `opts.cluster.config` があればそれを使い、それ以外では `paths.clusterConfigPath` を読み込みます。既定値は `<dataDir>/cluster.akcc` です。
+Cluster を新しく組む場合は、起動前に ID を割り当てるか、生成された ID を使ってメンバー構成を作ります。各ノードの ID をメンバー構成と一致させ、ストアと一緒に保持してください。
 
-`NodeInfo::host` と `replPort` は Native のピアが使う接続先です。`dataPort` はクライアントへ返すルーティングヒントの既定の TCP ポートです。他のプロトコルの公開ポートはランタイムの `apiEndpoints` で指定し、リスナーを起動するには [API サーバー](/akkaradb-native/ja/api/low-level/api-server/usage/) を別途有効にします。
+`ClusterConfig` は一度だけ作り、`ClusterConfig::save(path, config)` で同じ構成を全ノードに配ります。構成を新しく作るたびに、通常はランダムな 128 ビットの Cluster ID が付きます。アドレスをそろえても、ノードごとに別々に作れば Cluster ID は別々です。ここは珍しく、同じ作業を繰り返すほうが手間も結果も増えます。
+
+`AkkEngine` は `opts.cluster.config` に構成があればそれを使います。省略時は `paths.clusterConfigPath` から読み込みます。既定のパスは `<dataDir>/cluster.akcc` です。
+
+`NodeInfo::host` と `replPort` は他の Native ノードが接続するときに使います。`dataPort` は、クライアントに返す接続先情報の既定 TCP ポートです。他のプロトコルの公開ポートはランタイムの `apiEndpoints` に指定します。実際に待ち受けを始めるには [API サーバー](/akkaradb-native/ja/api/low-level/api-server/usage/) も有効にしてください。
 
 ## ループバックで MIRROR を 2 ノード起動する
 
-新規ディレクトリを使う例です。`provisionLoopbackMirror()` を一度実行し、二つのプロセスでそれぞれ `openLoopbackMirrorNode(true)` と `openLoopbackMirrorNode(false)` が返したエンジンを保持します。両ノードが接続してから Primary に書き込みを送ります。この非 Raft 構成では、データを保持できる coordinator-eligible ノードのうち先頭のノードが Primary になります。構成に含まれる Replica の耐久化 ACK を要求しているため、ACK が失敗した場合は操作結果の確認が必要になることがあります。
+空の作業場所で `provisionLoopbackMirror()` を一度実行します。次に二つのプロセスを起動します。一方は `openLoopbackMirrorNode(true)`、もう一方は `openLoopbackMirrorNode(false)` を呼び、返されたエンジンをそれぞれ開いたままにします。両ノードがつながったら Primary に書き込んでください。
+
+この非 Raft 構成では、データを保持でき、コーディネータになれるノードのうち、構成の先頭にあるものが Primary になります。構成に含まれる Replica の永続化を ACK で確認する設定です。ACK が失敗した場合は、操作の結果を別途確認する必要があります。
 
 ```cpp
 #include "akk/engine/AkkEngine.hpp"
@@ -106,26 +114,28 @@ std::unique_ptr<engine::AkkEngine> openLoopbackMirrorNode(bool primary) {
 }
 ```
 
-非 Raft MIRROR の Replica は、共通の構成から Primary を解決できます。ランタイム側でも Primary ID を指定する場合は、保存済みの ID と一致させます。初回起動ではロールを明示してください。固定 Primary MIRROR の `AUTO` は、構成と一致する有効なリースが永続化されている場合にそれを使います。データ Raft の選挙は別の経路で実行され、`FailoverPolicy` が適用されます。
+非 Raft MIRROR の Replica は、共通の構成を見て Primary を判断します。ランタイム側でも Primary ID を指定するなら、保存済みの ID と一致させてください。初回起動では各ノードのロールを明示します。固定 Primary の MIRROR で `AUTO` を使うと、保存済みの有効なリースが構成と一致する場合にそのリースを参照します。データ Raft のリーダー選挙は `FailoverPolicy` に従います。
 
 ## レプリケーション通信を設定する
 
-既定は `SECURE` です。各ノードは永続化された ID シードを使い、通常の既定パスは `<dataDir>/cluster.identity` です。起動前に ID を用意し、対応する**公開鍵**を `cluster.runtime.secure.pinnedPeers` として配布します。シードは非公開のまま永続的に保存します。シードを置き換えると、ピアが期待する鍵が変わります。
+既定の通信方式は `SECURE` です。各ノードは長期保存したシードから鍵を作ります。シードの既定の保存先は通常 `<dataDir>/cluster.identity` です。起動前にシードを用意し、そこから得た**公開鍵**をピアに配り、`cluster.runtime.secure.pinnedPeers` に登録します。シードはノードごとに非公開で長期保存します。シードを置き換えた場合は、ピア側の公開鍵ピンも更新が必要です。
 
-`akk/crypto/Identity.hpp` の `akkaradb::crypto::IdentityStore` で、指定パスのシードを読み込むか作成できます。`loadOrCreate().publicKey` の生の公開鍵を、構成済みの数値 `NodeInfo::nodeId` と組にして `ClusterPeerPublicKeyPin` に設定します。シードファイルはそのノードに保持します。固定 Primary MIRROR では `secure.expectedPrimaryNodeId` で Replica が想定する Primary を確認できます。`QUORUM_FENCED` では、権限投票のみの witness を含めたすべての権限投票ノードにもピンを設定します。
+`akk/crypto/Identity.hpp` の `akkaradb::crypto::IdentityStore` を使うと、指定のパスでシードを読み込めます。ファイルがなければ作成します。`loadOrCreate().publicKey` が返す公開鍵と、構成で割り当てた数値 ID の `NodeInfo::nodeId` を組にして、`ClusterPeerPublicKeyPin` に設定してください。
 
-| ロールまたはモード | 必要なピアのピン |
+固定 Primary の MIRROR では、Replica が接続すべき Primary を `secure.expectedPrimaryNodeId` で確認できます。`QUORUM_FENCED` を使うときは、データを持たず権限の投票だけを行う witness も含め、権限に投票する全ノードの公開鍵をピン留めします。
+
+| ロールまたはモード | 公開鍵のピン留めが必要な相手 |
 |---|---|
 | 非 Raft MIRROR の Primary | 各データ Replica |
 | 非 Raft MIRROR の Replica | 構成で指定した Primary |
 | PARTITIONED とデータ Raft | 他のデータピア |
 | STRIPE | 他のデータノードと専用メタデータ投票ノード |
 
-`PLAIN` はループバックおよび検証済み LAN 内アドレスの広告に限定されます。プライベートネットワークで到達できても、認証や暗号化の保証はありません。リスナーに到達できるすべてのプロセスを信頼できる場合だけ使います。Cluster の SECURE ID とクライアント向け API TLS 証明書は個別に設定します。
+`PLAIN` でピアに知らせられる接続先は、ループバックか、アドレス検証に通る LAN 内のものに限られます。通信は認証・暗号化なしで行うため、待ち受けポートに到達できるすべてのプロセスを信頼できる場合に限って使ってください。Cluster の SECURE 用の鍵とクライアント向け API の TLS 証明書は、別々に設定します。
 
 ## Native Raft トランザクションを有効にする
 
-MIRROR Raft または PARTITIONED Raft の各参加ノードで、起動前に次の設定を行います。共有構成で `RAFT_QUORUM` を選択し、各ノードが永続ストレージを使う前提です。`paths.transactionDir` はデータベースと共に保持します。`dataDir` から導出する場合の既定値は `transactions` サブディレクトリです。
+共有構成で `RAFT_QUORUM` を選び、すべての参加ノードで永続ストレージを使います。そのうえで、MIRROR Raft または PARTITIONED Raft の各ノードを起動する前に、次の設定を加えます。`paths.transactionDir` の内容はデータベースと一緒に保持します。`dataDir` からパスを決める場合は、その下の `transactions` が既定値です。
 
 ```cpp
 opts.components.walEnabled = true;
@@ -138,31 +148,35 @@ if (opts.components.blobEnabled) {
 }
 ```
 
-`AkkEngine::begin()` から通常の Native トランザクション操作を利用します。結果が不明な場合は、アプリケーションの書き込みを再送する前に `transactionOutcome(id)` で確認します。予約と復旧の詳細は [2PC トランザクション](/akkaradb-native/ja/api/low-level/architecture/cluster/#2pc-トランザクション) を参照してください。
+`AkkEngine::begin()` で開始し、通常の Native トランザクション操作を使います。結果が分からないときは、書き込みを再送する前に `transactionOutcome(id)` で確認してください。予約と復旧の仕組みは [2PC トランザクション](/akkaradb-native/ja/api/low-level/architecture/cluster/#2pc-トランザクション) を参照してください。
 
 ## 運用と復旧
 
-- 再起動時にはノードのデータベースと Cluster メタデータを一緒に保持します。トラフィックを受け付ける前に接続・復旧状態を確認してください。初期同期中の Replica は live 集合へ移行してから ACK 対象になります。
-- 再接続時には保持済み履歴による追いつきを試みます。対応する経路ではスナップショットから復旧できます。履歴の分岐が検出された場合や、復旧したストレージが永続化済みの送信境界より古い場合は、両方のデータベースを保全し、オフラインで修復してから復旧マーカーを解除します。
-- ノード交換は構成の遷移として扱います。対象モードの Native メンバーシップ・配置操作と quorum ポリシーに従います。固定 Primary MIRROR の昇格には認可されたフェンシング経路、直前の epoch と Primary、期待する耐久化シーケンスが必要です。
-- アップグレード時は、参加ノードの Cluster 構成、通信実装、オプションのバックエンドバイナリに互換性が必要です。Cluster ID を明示的に保持せず構成を作り直すと、新しい ID が付きます。
+- 再起動するときは、ノードのデータベースと Cluster のメタデータを一緒に残します。接続状況と復旧の進み具合を見てからトラフィックを受け付けます。初期同期中の Replica は、追いついて live 状態になってから ACK の対象になります。
+- 再接続した Replica は、残っている履歴で追いつこうとします。対応する経路では、スナップショットからも復旧できます。履歴が分岐したか、復旧したストレージが永続化済みの送信位置まで届いていない場合は、両方のデータベースを保全します。オフラインでデータを修復してから復旧マーカーを解除してください。
+- ノードを交換するときは、そのモードが定める Native のメンバー変更・配置変更手順と quorum の条件に従います。固定 Primary の MIRROR で昇格するには、認可されたフェンシング手順、直前の epoch と Primary、期待する永続化済みシーケンスが必要です。
+- アップグレードする前に、各ノードの Cluster 構成、通信実装、使用するバックエンドのバイナリに互換性があるか調べます。構成を作り直す場合、Cluster ID を明示的に引き継がなければ新しい ID が付きます。
 
 | 症状 | 確認事項 |
 |---|---|
-| バックエンドを読み込めない | Cluster 共有ライブラリが Native コアに対応し、`runtimeBackendPath` が意図したライブラリを指しているか。 |
-| 構成またはロールの検証に失敗する | バイナリの `node.id` が共有構成と一致し、構成上の Primary が必要な権限を持つか。広告エンドポイントとモード固有のポートが重複していないか。 |
+| バックエンドを読み込めない | Native コアと Cluster 共有ライブラリの組み合わせ、および `runtimeBackendPath` の読み込み先を確認します。 |
+| 構成またはロールの検証に失敗する | バイナリの `node.id` を共有構成と照合し、Primary に必要な権限があるか確認します。ピアに知らせる接続先とモード固有のポートの重複も確認します。 |
 | ピアが再接続を繰り返す | レプリケーションポート、Cluster ID、構成フィンガープリント、生存監視設定、通信方式、公開鍵のピンを確認します。 |
-| 書き込みが ACK を待ち続ける | 選んだステージを確認できる構成済みまたは live の Replica が十分にあるか。再構築中の Replica は追いついてから live ACK 集合に加わります。 |
-| `REPLICATION_DIVERGENCE` を報告する | オフライン修復のためにデータベースと Cluster 状態を保全し、非 Raft のメンバーシップパスに付く `.replication-frontier` と `.replication-recovery-required` を確認します。 |
+| 書き込みが ACK を待ち続ける | 設定した段階まで進んだことを確認できる Replica が、構成内または live 状態に必要な台数あるかを見ます。再構築中の Replica が live の ACK 対象に加わるのは、追いついてからです。 |
+| `REPLICATION_DIVERGENCE` を報告する | オフライン修復に備え、データベースと Cluster の状態を保全します。非 Raft のメンバーシップパスに続く `.replication-frontier` と `.replication-recovery-required` を確認します。 |
 
-`node.id`、`cluster.akcc`、および `cluster.identity` は、そのノードのデータと一緒に保持します。非 Raft のメンバーシップファイルは通常 `dataDir` 下の `cluster.membership` です。ローカルのロールとリース記録は `cluster.akmf` に保存されます。バックアップには整合性のあるストレージイメージと、有効な WAL、SST、Manifest、VersionLog、Blob、トランザクションの状態を含めます。別ノードの ID で復元先の識別情報を上書きしないでください。
+`node.id`、`cluster.akcc`、`cluster.identity` は、そのノードのデータと一緒に保持します。非 Raft のメンバーシップファイルは、通常 `dataDir` 下の `cluster.membership` です。ローカルのロールとリースの記録は `cluster.akmf` にあります。バックアップには整合性の取れたストレージイメージを使い、有効にしている WAL、SST、Manifest、VersionLog、Blob、トランザクションの状態を含めます。復元先のノード ID は元の値を保ちます。
 
 ### Replica の再起動と交換
 
-計画再起動では、ノード ID、SECURE の識別情報、データベースを保持します。固定 Primary MIRROR では同じロールで起動し、永続化済みの適用位置から追いつくまで監視します。新しく Replica を用意する場合は、新しい識別情報を割り当て、ピア通信を許可する前に対象のメンバー構成に追加します。既存の Replica を停止する前に quorum と ACK の条件を確認してください。一時切断は live 集合だけに影響します。構成済みメンバーの除外には、モードに合ったメンバー変更が必要です。
+計画再起動では、ノード ID、SECURE の鍵、データベースをそのまま使います。固定 Primary の MIRROR なら同じロールで起動し、永続化した適用位置から追いつくまで進み具合を確認します。新しい Replica には新しい識別情報を割り当て、ピア間の通信を許可する前にメンバー構成に追加します。
 
-対応する Native の配置変更には `reconfigureCluster()` を使います。データ Raft の投票メンバーを変える場合は joint consensus の設定が必要です。learner を有効にしている場合は、昇格前に追いつかせます。STRIPE の配置変更はメタデータ quorum と、運用で選んだ転送・中断設定に従います。データの移行と合わせて広告エンドポイントとクライアントの接続先を更新します。
+既存の Replica を停止する前に quorum と ACK の条件を確認してください。一時切断で変わるのは live のノードの一覧です。構成から外すときは、対象モードのメンバー変更手順を使います。
+
+Native でサポートする配置変更には `reconfigureCluster()` を使います。データ Raft の投票メンバーを変えるときは joint consensus を設定します。learner を使う場合は、昇格の前に追いつかせます。STRIPE の配置変更は、メタデータ quorum と設定済みの転送・中断ポリシーに従います。データの移行に合わせて、ピアに知らせる接続先とクライアントの接続先を更新してください。
 
 ### Primary の再起動と昇格
 
-非 Raft MIRROR の構成済み Primary を再起動する場合は、同じデータベースと識別情報を保持し、Replica の再接続を待ちます。Primary を交換するには、書き込みを停止し、候補ノードの耐久化済みシーケンスを確認して、フェンシングポリシーに従って新 Primary の起動を認可します。Cluster ID を保持した置換構成を一つ作り、`cluster.runtime.mirrorPromotion` で直前の Primary ID と epoch、候補の期待する耐久化済みシーケンスを指定します。各ノードはロールを明示して起動します。`primaryNodeId` だけを変えると、別の Primary を記録している既存のメンバーシップと一致せず、起動が拒否されます。データ Raft ではフェイルオーバーポリシーに従って選挙またはリーダー移譲を使います。
+非 Raft MIRROR の構成済み Primary を再起動する場合は、同じデータベースと識別情報を使い、Replica の再接続を待ちます。Primary を交換する場合は、まず書き込みを止め、候補ノードがどのシーケンスまで永続化したかを確認します。次にフェンシングポリシーに従って新しい Primary の起動を認可します。
+
+元の Cluster ID を引き継いだ置換用の構成を一つ作ります。`cluster.runtime.mirrorPromotion` には、直前の Primary ID と epoch、候補に期待する永続化済みシーケンスを指定します。各ノードはロールを明示して起動してください。`primaryNodeId` だけを変えると、既存のメンバーシップに記録された Primary と一致せず起動に失敗します。データ Raft ではフェイルオーバーポリシーに従い、選挙またはリーダー移譲を使います。

@@ -1,13 +1,13 @@
 ---
 title: VersionLog の使い方
-description: バージョン履歴の有効化、過去時点読み取り、永続化設定、ロールバック操作の使い方です。
+description: VersionLog を有効にし、以前の値を読んで、必要なキーだけを戻すための手順です。
 ---
 
-このページは、VersionLog を有効にして、履歴取得、過去時点読み取り、ロールバック API を使いたい場合に読むページです。保存形式、復旧、サイドカー、保持処理、運用上の制限は [VersionLog のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/version-log/) と [VersionLog の運用](/akkaradb-native/ja/api/low-level/version-log/operations/) に分けています。
+あるキーを二度書き、最初の値を読み返しましょう。エンジンを開くときに VersionLog を有効にすれば、履歴の読み取りからロールバックまで試せます。ファイル形式と復旧の仕組みは [VersionLog のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/version-log/)、統計や保守ツールは [VersionLog の運用](/akkaradb-native/ja/api/low-level/version-log/operations/) にまとめています。
 
 ## 履歴を有効にする
 
-バージョン履歴はデフォルトでは無効です。エンジンを開く前に有効化します。
+履歴は既定で無効です。エンジンを開く前に `components.versionLogEnabled = true` を指定します。
 
 ```cpp
 akkaradb::engine::AkkEngineOptions opts;
@@ -18,36 +18,36 @@ opts.vlog.syncMode = akkaradb::engine::vlog::VLogSyncMode::BATCHED_SYNC;
 auto db = akkaradb::engine::AkkEngine::open(std::move(opts));
 ```
 
-`paths.dataDir` を指定すると、`paths.versionLogPath` を空にした場合は `<dataDir>/history.akvlog` が使われます。別の保存場所を使う場合は `opts.paths.versionLogPath` を指定してください。
+`paths.dataDir` を指定して `paths.versionLogPath` を空にすると、`<dataDir>/history.akvlog` が使われます。置き場所を変える場合は `opts.paths.versionLogPath` を指定します。
 
 ## 永続化モードを選ぶ
 
-VersionLog と WAL は別コンポーネントです。最新値の経路が永続化済みでも、すべての履歴エントリが VersionLog 側の同期境界を越えているとは限りません。
+現在値を記録する WAL と履歴を記録する VersionLog は、それぞれの条件で同期します。現在値を永続化できていても、履歴はまだ同期を待っていることがあります。履歴の書き込みをどこまで待つかは、次のモードで選びます。
 
-| モード | 挙動 | 主な用途 |
+| モード | 何を行うか | 使う場面 |
 |---|---|---|
-| `SYNC` | 各 VersionLog エントリを書き込み、永続化同期してから返ります。 | 履歴の永続性を最優先する場合。書き込みスループットは落ちます。 |
-| `ASYNC` | ログの追記を非同期で処理します。履歴の可視性は対応する変更の反映と公開に従い、物理同期が後になる場合があります。 | 同期までの時間差を許容する場合。 |
-| `BATCHED_SYNC` | バックグラウンドワーカーでまとめ、バッチ単位で永続化同期します。 | 1 書き込み 1 同期を避けつつ、履歴の永続性も重視する場合。 |
+| `SYNC` | 履歴エントリごとに書き込み、ストレージへの同期を待ちます。 | 毎回の同期を優先する場合。同期した回数だけ書き込みに待ち時間がかかります。 |
+| `ASYNC` | 履歴を非同期で追記します。履歴が見える時点は対応する変更の反映・公開に従い、ストレージ同期はその後になる場合があります。 | 同期までに時間差があってもよい場合。 |
+| `BATCHED_SYNC` | バックグラウンドワーカーが複数の追記をまとめ、バッチごとに同期します。 | 履歴を同期しつつ、一件ごとの同期をまとめたい場合。 |
 
-`groupN`、`groupMicros`、`groupBytes` は非同期/バッチフラッシュのまとめ条件です。`asyncMaxPendingBytes` は未処理の履歴ログバイト数を制限し、必要に応じて書き込み側にバックプレッシャーをかけます。
+`groupN`、`groupMicros`、`groupBytes` は、エントリの件数、待つ時間、バイト数でバッチを区切る設定です。`asyncMaxPendingBytes` は処理待ちバイト数の上限で、追記が上限に近づけば新たな書き込みを抑えます。
 
-直近の履歴を明示的なチェックポイントとして永続化境界まで進めたい場合は、`AkkEngine::forceSync()` を呼びます。
+ここまでの履歴を同期してから次の作業へ進みたい場合は、`AkkEngine::forceSync()` を呼びます。
 
 ## 任意の圧縮
 
-VersionLog の圧縮は opt-in です。
+履歴値を圧縮するなら、Zstd と圧縮レベルを指定します。
 
 ```cpp
 opts.vlog.codec = akkaradb::engine::vlog::VLogCodec::ZSTD;
 opts.vlog.zstdCompressionLevel = 1;
 ```
 
-圧縮レコードは内部に元サイズを保持し、`VersionEntry` として返す前に展開されます。圧縮後ペイロードとサイズ prefix の合計が生値より小さい場合だけ圧縮保存されます。
+圧縮したデータは元のサイズと一緒に保存します。圧縮後のサイズにプレフィックスを足しても元の値より小さい場合だけ、圧縮した形で書きます。`VersionEntry` の値は、読み出すときに展開されます。
 
 ## セグメント化と保持
 
-VersionLog はデフォルトで `segmentBytes = 64 MiB` のセグメント化された保存形式を使います。古い履歴を閉じたセグメントから削除したい場合は保持境界を設定します。
+VersionLog は既定で `segmentBytes = 64 MiB` を目安にセグメントを切り替えます。すでに閉じたセグメントを削除したい場合は、保持条件を設定します。
 
 ```cpp
 opts.vlog.segmentBytes = 64ULL * 1024ULL * 1024ULL;
@@ -55,13 +55,13 @@ opts.vlog.retentionDays = 30;
 opts.vlog.retentionMinCommitSeq = 0;
 ```
 
-`retentionDays` と `retentionMinCommitSeq` は OR 条件です。どちらかの境界に達した閉じたセグメントが削除候補になります。削除前に、境界時点の状態が消えてしまうキーについて合成 retention-base エントリを書くため、保持された範囲以降の `getAt()`、`history()`、ロールバックは必要な開始状態を持てます。
+`retentionDays` と `retentionMinCommitSeq` のうち、どちらかの条件を満たした閉じたセグメントが削除候補です。削除により保持範囲の開始時点の値が消えてしまうキーには、その時点の状態を書き足してから削除します。これにより、保持範囲内の `getAt()`、`history()`、ロールバックに必要な開始状態が残ります。
 
-ベース境界より前の問い合わせは利用できません。`history()` の最初のエントリが `VLOG_FLAG_RETENTION_BASE` 付きの合成エントリになることがあります。
+保持範囲より前の値は読み出せません。`history()` の先頭が、削除に備えて書いた `VLOG_FLAG_RETENTION_BASE` 付きのエントリになることがあります。
 
 ## 並列書き込み受付
 
-書き込みの多いローカルワークロードでは、`PARALLEL` 書き込み受付により、独立したレーンワーカーで VersionLog レコードを永続化できます。
+書き込みが多いスタンドアロン構成では、`PARALLEL` を選ぶとレーンごとのワーカーで履歴を永続化できます。
 
 ```cpp
 opts.vlog.syncMode = akkaradb::engine::vlog::VLogSyncMode::ASYNC;
@@ -71,11 +71,11 @@ opts.vlog.parallelPendingLimitScope =
     akkaradb::engine::vlog::VLogParallelPendingLimitScope::GLOBAL;
 ```
 
-`PARALLEL` は `syncMode = ASYNC` を要求します。同じキーの書き込みは安定した key fingerprint により同じレーンに入り、順序を保ちます。`GLOBAL` は `asyncMaxPendingBytes` を全レーン合計に適用し、`PER_LANE` はレーンごとに適用します。
+`PARALLEL` には `syncMode = ASYNC` が必要です。どのレーンに入れるかはキーフィンガープリントで決めるため、同じキーへの書き込みは同じレーンで順序を保ちます。`asyncMaxPendingBytes` を全レーン合計で適用する場合は `GLOBAL`、レーンごとなら `PER_LANE` を使います。
 
 ## キーの履歴を読む
 
-通常の書き込みは対象キーの履歴を追加します。非同期モードでは、履歴が処理待ちの時点で書き込み呼び出しが返ることがあります。
+通常の書き込みで、対象キーの履歴が増えます。非同期モードでは、履歴の追記が処理待ちでも書き込みの呼び出しは返ることがあります。
 
 ```cpp
 db->put(bytes("profile:1"), bytes("v1"));
@@ -91,25 +91,25 @@ for (const auto& entry : history) {
 }
 ```
 
-`history(key)` は、シーケンス番号順の履歴を返します。VersionLog が無効な場合、またはそのキーに履歴がない場合は、ジェネレーターは要素を返しません。
+`history(key)` は、呼び出したときの履歴を `ArenaGenerator<VersionEntry>` でシーケンス順に返します。VersionLog が無効か、キーの履歴がなければ、ジェネレーターから項目は返りません。
 
-`history()` は呼び出した時点で読み取り対象を取得し、`ArenaGenerator<VersionEntry>` で遅延列挙します。カーソルが 1 つ進むと、それまで参照していたエントリは無効になります。必要な値はコピーしてください。列挙中に読み取りエラーが発生した場合は、その時点で例外が返ります。`close()` の前にカーソルを破棄してください。
+カーソルを進めると、直前の項目への参照は使えなくなります。あとで必要な値はコピーしておきます。読み取りエラーが起きた場合は、走査中に例外が出ます。`close()` の前にカーソルを破棄してください。
 
 ## VersionEntry を読む
 
-| フィールド | 意味 |
+| フィールド | 何が入るか |
 |---|---|
-| `seq` | 変更ごとに単調増加するエンジンシーケンス番号です。`getAt()` やロールバック API の入力に使います。 |
-| `sourceNodeId` | 変更の発生元です。ローカル書き込み、replica 適用、ロールバック書き込みを区別できます。 |
-| `timestampNs` | エンジンが記録した追加時刻です。診断には使えますが、履歴の順序は `seq` が基準です。 |
-| `flags` | 保存フラグです。ロールバックエントリと retention-base エントリもここで判別できます。 |
-| `value` | 公開される値のバイト列です。圧縮レコードは返却前に展開されます。 |
+| `seq` | 変更のときに割り当てたシーケンス番号。`getAt()` やロールバックに渡します。 |
+| `sourceNodeId` | 変更の発生元。手元のノードへの書き込み、レプリカの適用、ロールバックを区別できます。 |
+| `timestampNs` | エンジンが記録した追加時刻。診断に使えます。 |
+| `flags` | ロールバックや保持境界のベースエントリを見分けるフラグ。 |
+| `value` | 値を表すバイト列。圧縮データは展開済みです。 |
 
-安定した履歴カーソルとして扱うべきなのは `seq` です。壁時計時刻はメタデータで、`getAt()` の解決には使われません。
+履歴の順序や `getAt()` の読み取り位置は `seq` で決まります。時刻を調べるときは `timestampNs` を参照します。
 
 ## 指定シーケンス時点で読む
 
-`getAt(key, seq)` は、`seq` 以下の最後の履歴値をスタンドアロンで返します。
+スタンドアロンの `getAt(key, seq)` は、指定した位置までに記録した、最も新しい履歴の値を読みます。
 
 ```cpp
 db->put(bytes("profile:1"), bytes("v1"));
@@ -128,22 +128,22 @@ if (firstSeq) {
 }
 ```
 
-`getAt()` は、該当する履歴がない場合、選ばれた履歴が削除レコードの場合、または VersionLog が無効な場合に `std::nullopt` を返します。クラスタでは `getAt(key, Revision{streamId, seq})` を使って対象ストリームを明示できます。`revisionStreamId(key)` で現在のストリーム ID を確認できます。
+値が見つからない場合、選んだ履歴が削除レコードの場合、VersionLog が無効な場合は `std::nullopt` です。クラスタでストリームを指定するなら `getAt(key, Revision{streamId, seq})` を使います。現在のストリーム ID は `revisionStreamId(key)` で確認できます。
 
 ## API の挙動
 
-| API | VersionLog 無効 | キーがない、または見える値がない | close 後 |
+| API | VersionLog が無効なとき | キーがない、またはその位置で値が見つからないとき | `close()` 後 |
 |---|---|---|---|
-| `history(key)` | 空のジェネレーター | 空のジェネレーター | throw |
-| `getAt(key, seq)` | `std::nullopt` | `std::nullopt` | throw |
-| `rollbackKey(key, seq)` | throw | 古い値がなければ tombstone を書く | throw |
-| `rollbackTo(seq)` | throw | すでに対象シーケンス以前の key は対象外 | throw |
+| `history(key)` | 空のジェネレーター | 空のジェネレーター | 例外 |
+| `getAt(key, seq)` | `std::nullopt` | `std::nullopt` | 例外 |
+| `rollbackKey(key, seq)` | 例外 | 古い値がなければ削除レコード（tombstone）を書きます。 | 例外 |
+| `rollbackTo(seq)` | 例外 | 最後の変更が対象シーケンス以前のキーは含めません。 | 例外 |
 
-ロールバックは、新しいシーケンス番号で通常の書き込み経路に復元用の変更を追加します。対象が保持境界より古い場合は `PERMANENT_FAILURE` になることがあります。
+ロールバックでは通常の書き込み経路を使い、復元用の変更を新しいシーケンスで追加します。保持範囲より古いところまで戻そうとすると、`PERMANENT_FAILURE` になることがあります。
 
 ## 1 つのキーを戻す
 
-`rollbackKey(key, targetSeq)` は、キーの値をスタンドアロンで復元します。対象時点でキーが存在しなかった場合は削除レコードを書きます。
+スタンドアロンでキーを一つ戻すには、`rollbackKey(key, targetSeq)` に復元したい時点を渡します。その時点にキーがなければ削除レコードを書きます。
 
 ```cpp
 if (firstSeq) {
@@ -157,21 +157,23 @@ if (firstSeq) {
 }
 ```
 
-`RollbackResult` には操作 ID と、キーごとの `APPLIED`、`DEFERRED`、`CONFLICT`、`PERMANENT_FAILURE` が入ります。`complete()` はすべての結果が `APPLIED` の場合に真です。
+`RollbackResult` には、操作 ID とキーごとの結果が入ります。結果は `APPLIED`、`DEFERRED`、`CONFLICT`、`PERMANENT_FAILURE` のいずれかです。すべてが `APPLIED` のとき、`complete()` は真になります。
 
 ## 変更されたキーをまとめて戻す
 
-`rollbackTo(targetSeq)` はスタンドアロンで、対象より後に変更されたキーを探して復元します。各キーに新しい変更を追加します。Cluster では単一キーの復元に `Revision`、複数ストリームの復元に `createClusterCheckpoint()` で作った `ClusterCheckpoint` が必要です。クラスタ全体の復元はキーごとに結果を返し、一部だけ適用される場合があります。
+スタンドアロンの `rollbackTo(targetSeq)` は、指定位置より後で変更されたキーを探します。各キーの復元は、新しい変更として追加します。クラスタでキーを一つ戻すには `Revision`、複数ストリームを戻すには `createClusterCheckpoint()` で作った `ClusterCheckpoint` が必要です。結果はキーごとに返り、その一部だけが適用されることもあります。
 
-`RollbackOptions::execution` は既定の `IMMEDIATE` のほか、`IMMEDIATE_AND_DEFER_FAILED` と `NEXT_STARTUP` を選べます。遅延処理を有効にすると `paths.rollbackJournalPath` に保存し、次回の起動後にワーカーが再試行します。既定の `FAIL_IF_CHANGED` は、計画時点より新しい変更を `CONFLICT` として返します。`OVERWRITE_LATEST` はその変更も過去の値で上書きします。
+`RollbackOptions::execution` の既定値は `IMMEDIATE` です。`IMMEDIATE_AND_DEFER_FAILED` と `NEXT_STARTUP` も選べます。後回しになった処理は `paths.rollbackJournalPath` に書き、次回の起動後にワーカーが再試行します。
+
+競合時の既定値は `FAIL_IF_CHANGED` です。計画を立てたあとで変更されたキーは `CONFLICT` として返します。その変更も過去の値で上書きするなら `OVERWRITE_LATEST` を選びます。
 
 ## 同期と終了
 
-`AkkEngine::forceSync()` は、WAL と VersionLog が有効な場合に両方を同期します。
+有効な WAL と VersionLog を終了前に同期するなら、`AkkEngine::forceSync()` を呼びます。
 
 ```cpp
 db->forceSync();
 db->close();
 ```
 
-`close()` は VersionLog ワーカーを止め、ファイルをフラッシュし、必要なら派生サイドカーを書き、非同期書き込みで発生していたエラーがあれば表面化させます。
+`close()` は VersionLog のワーカーを止め、ファイルをフラッシュします。必要に応じてサイドカーを書き、非同期の書き込みでエラーが起きていれば報告します。

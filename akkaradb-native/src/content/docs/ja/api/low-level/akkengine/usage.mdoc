@@ -1,24 +1,20 @@
 ---
 title: AkkEngine の使い方
-description: akkaradb::engine::AkkEngine を直接制御するための開発者ガイドです。
+description: AkkEngine を開き、バイト列を読み書きし、閉じるまでの手順です。
 ---
 
-低レベル API である `akkaradb::engine::AkkEngine` は、バイト列指向の低レベルなキー/値ストレージエンジンです。キーと値は `std::span<const uint8_t>` として渡され、エンジン自体はスキーマを一切解釈しません。
-
-この層を使用することで、キーのレイアウト、値のエンコード、耐久性（WAL）、範囲スキャン、バージョン履歴、およびストレージエンジン全体の挙動を、呼び出し側から直接制御できます。
+まずはエンジンを開き、キーを 1 個書いて読み返します。ディスクに保存したいときは `paths.dataDir` を指定してください。キーも値も `std::span<const uint8_t>` で渡すので、形式はアプリケーション側で決めます。以下の例では人間向けに文字列を使います。エンジンは読みやすさで加点してくれません。
 
 ## ユースケース（使うべき場面）
 
-`AkkEngine` を直接制御するのが向いているのは、以下のようなユースケースです。
+`AkkEngine` を直接使うと、既存のバイナリ形式をそのまま保存できます。JNI やネットワークのプロトコルからバイト列を受け取るとき、あるいは WAL、MemTable、SST、Blob、VersionLog の動作を個別に確かめたいときにも向いています。どの部品を使い、書き込み後にどこまで待つかは、エンジンを開くときに設定します。
 
-- バイト列のハンドリングを前提としたネットワークサーバー、JNI ブリッジ、プロトコル層を実装する。
-- 独自のバイナリキー/値形式がすでに存在しており、高レベルな型付きテーブルのエンコード処理を挟みたくない。
-- WAL、MemTable、SST、Blob、VersionLog、およびスキャンの挙動を直接検証・カスタマイズしたい。
-- 耐久性の担保レベルや、ストレージのコンポーネント構成を明示的にコントロールしたい。
-
-なお、C++ の構造体（モデルクラス）を中心とした一般的なアプリケーションコードでは、通常は高レベルの `AkkaraDB` や `PackedTable` API を使用した方が、コードの可読性と生産性が向上します。
+C++ の構造体でデータを扱うなら、高レベルの `AkkaraDB` と `PackedTable` が型のエンコードを引き受けます。
 
 ## インクルードと名前空間
+
+C++23 の環境で、次のヘッダーをインクルードします。
+
 ```cpp
 #include "akk/engine/AkkEngine.hpp"
 
@@ -35,7 +31,7 @@ namespace engine = akkaradb::engine;
 
 ```
 
-低レベル API は C++23 を前提として設計されており、インターフェースには `std::span` が多用されています。コードの記述を簡潔にするため、以下のようなバイト列変換用のヘルパー関数を用意しておくことを推奨します。
+例で使う `bytes()` と `text()` も用意します。入力の `std::span` は、値をコピーせずに参照を渡せます。
 
 ```cpp
 std::span<const uint8_t> bytes(std::string_view value) {
@@ -61,12 +57,11 @@ std::string text(const std::vector<uint8_t>& value) {
 
 ```
 
-> **⚠️ 注意**
-> `bytes()` が返すのは対象オブジェクトの「ビュー（参照）」です。エンジンへの各種呼び出しが完了するまで、元となる文字列やバッファのライフタイムが維持されている（有効である）必要があります。文字列リテラルを渡す場合は安全ですが、破棄直前の一時オブジェクト（右辺値）に対する span を渡しないよう注意してください。
+`bytes()` は元のバッファを指すだけです。エンジンが呼び出しを終えるまで、元の文字列やバッファを残してください。文字列リテラルはそのまま渡せます。
 
 ## エンジンのオープン
 
-インメモリでのテストや動作検証では、永続化コンポーネントをすべて無効化して起動できます。
+まずメモリ上だけで試すなら、永続化に使うコンポーネントを次のように切ります。
 
 ```cpp
 engine::AkkEngineOptions opts;
@@ -79,10 +74,10 @@ auto db = engine::AkkEngine::open(std::move(opts));
 
 ```
 
-通常の組み込みデータベースとして永続化を行う場合は、基点となる `paths.dataDir` を設定します。各コンポーネントの個別のパスが空の場合、エンジンは `dataDir` をベースに自動で以下のサブパスを補完します。
+データをディスクに置くなら `paths.dataDir` を指定します。個別のパスが空なら、エンジンが次の場所を使います。
 
-| オプション | `dataDir` 設定時のデフォルト値 |
-| --- | --- |
+| オプション | `dataDir` を指定したときの既定パス |
+|---|---|
 | `paths.walDir` | `<dataDir>/wal` |
 | `paths.blobDir` | `<dataDir>/blobs` |
 | `paths.sstDir` | `<dataDir>/sstable` |
@@ -107,17 +102,13 @@ auto db = engine::AkkEngine::open(std::move(opts));
 
 ```
 
-この例では WAL をワーカースレッドでまとめて書き込み、同期が完了した時点で `put()` が返ります。既定の構成では WAL への書き込みと同期は呼び出しスレッドで実行します。復旧時の境界や世代の扱いは [WAL のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/wal/) を参照してください。
+この例ではワーカーが WAL の書き込みをまとめます。`put()` が返るのは同期が終わってからです。既定の設定では、書き込みも同期も呼び出し元のスレッドが行います。[WAL のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/wal/) に、同期を待つ条件や復旧時の扱いをまとめています。
 
-MemTable、SST、Blob、バージョン履歴、API サーバー、クラスタ関連を含む設定項目の全体像は、[低レベル API の設定オプション](/akkaradb-native/ja/api/low-level/options/) に分けています。
-
-同じエンジンを HTTP、TCP、gRPC から扱えるようにする場合は、[API サーバーの使い方](/akkaradb-native/ja/api/low-level/api-server/usage/) に分けています。
-
-Primary / Replica を明示してエンジンをレプリケーション構成で動かす場合は、[Cluster の使い方](/akkaradb-native/ja/api/low-level/cluster/usage/) に分けています。
+値を変えるときは [低レベル API の設定オプション](/akkaradb-native/ja/api/low-level/options/) で既定値を確認できます。HTTP、TCP、gRPC からつなぐなら [API サーバーの使い方](/akkaradb-native/ja/api/low-level/api-server/usage/)、レプリケーションを始めるなら [Cluster の使い方](/akkaradb-native/ja/api/low-level/cluster/usage/) を参照してください。
 
 ## 基本的な CRUD 操作
 
-`put()` は指定したキーで値を書き込み、すでに同一キーが存在する場合は上書きします。`remove()` は対象キーに削除マーカー（Tombstone）を書き込みます。最も標準的な読み取り API である `get()` の戻り値は `std::optional<std::vector<uint8_t>>` です。
+`put()` で値を書き、`get()` で読みます。同じキーにもう一度書けば値が変わります。`remove()` は削除レコード（tombstone）を書きます。
 
 ```cpp
 db->put(bytes("user:1"), bytes("Alice"));
@@ -136,7 +127,7 @@ db->remove(bytes("user:2"));
 
 ```
 
-ホットパスにおいて呼び出し側のバッファ（`std::vector`）を再利用し、追加のアロケーションを回避したい場合は `getInto()` を使用します。
+何度も読む箇所でバッファを使い回すなら、`getInto()` に手元の `std::vector` を渡します。
 
 ```cpp
 std::vector<uint8_t> out;
@@ -146,11 +137,11 @@ if (db->getInto(bytes("user:1"), out)) {
 
 ```
 
-対象のキーが存在しない場合、`get()` は `std::nullopt` を返し、`getInto()` は `false` を返します。
+キーが見つからなければ、`get()` は `std::nullopt`、`getInto()` は `false` を返します。
 
 ## バッチ処理
 
-`getBatch()` は、入力キーと同じ順序で結果を返します。スタンドアロンでは 1 回の呼び出しで可視スナップショットを 1 つ取得し、すべてのキーに使います。`getBatchInto()` は再利用できる出力バッファを使い、見つからなかったキーの出力値を空にします。
+`getBatch()` は指定したキーの順に結果を返します。スタンドアロンでは、呼び出しごとに一つの可視スナップショットを取り、すべてのキーに使います。`getBatchInto()` なら出力バッファを再利用できます。見つからなかったキーの出力値は空になります。
 
 ```cpp
 std::array<std::span<const uint8_t>, 3> keys{
@@ -160,11 +151,11 @@ std::vector<engine::AkkEngine::BatchGetResult> results;
 db->getBatchInto(keys, results);
 ```
 
-呼び出し中は入力キーを有効に保ち、`results` と同じ領域を指すキーを渡さないでください。例外時は結果が途中まで更新されている場合があります。
+呼び出しが終わるまで入力キーを残し、`results` と重なる領域を指さないようにしてください。例外で中断した場合は、結果が途中まで更新されていることがあります。
 
 ### トランザクションで読み書きする
 
-複数キーをアトミックに変更する場合は、Native C++ API の `begin()` を使います。既定の分離レベルは Serializable です。`begin({engine::TransactionIsolation::SNAPSHOT_ISOLATION})` を指定すると Snapshot Isolation になります。
+複数のキーを一緒に確定するには、Native C++ API の `begin()` でトランザクションを始めます。既定の分離レベルは Serializable です。Snapshot Isolation に切り替えるなら `begin({engine::TransactionIsolation::SNAPSHOT_ISOLATION})` を使います。
 
 ```cpp
 {
@@ -179,22 +170,22 @@ db->getBatchInto(keys, results);
 }
 ```
 
-スタンドアロンのトランザクションは、開始時のスナップショットと自分がステージした変更を読み取ります。どちらの分離レベルでも、ステージしたキーの競合を検証します。Serializable は単一キーの読み取りや範囲条件も検証し、範囲内への新規挿入も検出します。`TransactionConflict` が発生した場合は新しいセッションで再試行できます。`TransactionOutcomeUnknown` が発生した場合は、エンジンを閉じて開き直し、復旧後に結果を確認します。
+スタンドアロンでは、開始時点のスナップショットと、そのトランザクションで書き込み待ちにした変更を読めます。どちらの分離レベルでも、変更しようとしたキーの競合をコミット時に調べます。Serializable は、読んだキーと範囲も調べます。読み取った範囲内に別の処理がキーを挿入した場合も検出の対象です。
 
-セッションはムーブ専用で、同時に 1 つのスレッドから使います。スタンドアロンのトランザクションスキャンは `end()` や `rollback()` の後も取得済みの読み取りビューを保持できます。エンジンを閉じる前にセッションとカーソルを終了してください。[トランザクションの設定](/akkaradb-native/ja/api/low-level/options/) と [クラスタでの要件](/akkaradb-native/ja/api/low-level/cluster/usage/) も参照してください。
+`TransactionConflict` が出たら、新しいトランザクションで再試行できます。`TransactionOutcomeUnknown` が出た場合は、エンジンを閉じて開き直し、復旧した結果を確認してください。
+
+セッションはムーブ専用で、同時に使えるスレッドは一つです。スタンドアロンでトランザクションから作ったスキャンは、`end()` や `rollback()` の後も、取得済みのビューを保持できます。エンジンを閉じる前にセッションとカーソルを終わらせてください。[トランザクションの設定](/akkaradb-native/ja/api/low-level/options/) と [クラスタでの要件](/akkaradb-native/ja/api/low-level/cluster/usage/) も参照してください。
 
 ## キーの設計（キーレイアウト）
 
-ストレージエンジンは、生のバイト列を「辞書順（レキシカル順）」でソートして管理します。そのため、適切なキーレイアウトの設計はアプリケーション側の重要な責任となります。
-
-最も管理しやすい標準的なレイアウトは、コロンで区切った以下の構成です。
+エンジンはキーをバイト列の辞書順に並べます。種類ごとにまとめて読みたいなら、コロンなどで種別と ID を分けます。
 
 ```text
 <ドメイン>:<一意の識別子>
 
 ```
 
-例:
+たとえば、次のキーなら `user:` と `order:` で範囲を分けられます。
 
 ```text
 user:0000000000000001
@@ -203,9 +194,9 @@ order:0000000000000001
 
 ```
 
-数値 ID を文字列としてエンコードする場合は、必ず固定幅で**ゼロパディング**を行ってください。パディングを行わない場合、文字列比較のルールにより `"user:10"` が `"user:2"` よりも前にソートされてしまいます。
+数値 ID を文字列にして、数値の順に並べたい場合は桁数をそろえます。ゼロ埋めしないと、`"user:10"` は `"user:2"` より先です。数字でできた文字列は、見た目ほど数字ではありません。
 
-バイナリ形式の数値キーを設計する場合は、整数値を**ビッグエンディアン**（ソート可能形式）に変換してエンコードします。
+バイナリの整数なら、次のように固定幅のビッグエンディアンで書けます。大きい桁を先に置くと、バイト順で読んだときも数値順になります。
 
 ```cpp
 std::vector<uint8_t> userKey(uint64_t id) {
@@ -218,11 +209,9 @@ std::vector<uint8_t> userKey(uint64_t id) {
 
 ```
 
-このエンコードにより、バイト列としての前方一致・範囲スキャン（Iterator）の結果と、本来の数値の大小順が完全に一致するようになります。
-
 ## プレフィックススキャン
 
-`scan()` は、半開区間 `[startKey, endKey)` を読み取ります。返されるイテレータのビューは、呼び出し側が所有する `BufferArena` のライフタイムに依存するため、スキャン処理が完了するまで arena を破棄せずに生存させておく必要があります。
+`scan()` には開始キーと終了キーを渡します。`[startKey, endKey)` なので、開始キーは範囲に含み、終了キーは含みません。スキャン中は、ビューを置く `BufferArena` を残してください。
 
 ```cpp
 akkaradb::core::BufferArena arena;
@@ -236,7 +225,7 @@ for (auto it = rows.begin(); !(it == rows.end()); ++it) {
 
 ```
 
-`"user:"` から `"user;"` の範囲指定は、ASCII コードにおいて `';'` が `':'` の直後のバイトであるために成立しています。任意のバイナリプレフィックスに対して範囲を決定する場合は、次のように「インクリメントした次のプレフィックス」を動的に計算します。
+ASCII では `':'` のすぐ次が `';'` です。そのため、`"user:"` から `"user;"` の直前までを取れば、`"user:"` で始まるキーを読めます。任意のバイト列なら、末尾から繰り上げられるバイトを探して終了キーを作ります。
 
 ```cpp
 std::optional<std::vector<uint8_t>> nextPrefix(std::span<const uint8_t> prefix) {
@@ -253,7 +242,7 @@ std::optional<std::vector<uint8_t>> nextPrefix(std::span<const uint8_t> prefix) 
 
 ```
 
-計算した結果を元に、`[prefix, nextPrefix(prefix))` の半開区間でスキャンを実行します。次のプレフィックスが存在しない（すべて `0xff` の）場合は、上限なしの範囲として扱います。
+終了キーがあれば `[prefix, nextPrefix(prefix))` で走査します。すべてのバイトが `0xff` で繰り上げられなければ、上限を省きます。
 
 ```cpp
 auto prefix = bytes("user:");
@@ -267,7 +256,7 @@ auto rows = end
 
 ## Arena のライフタイム管理
 
-`scan()` および `getIntoArena()` が返す結果は、所有権を持たない内部データへのビュー（参照）です。そのため、割り当て元の `BufferArena` をリセット（`reset()`）、クリア、またはスコープ外で破棄した場合、これらのビューはすべて無効化されます。
+`scan()` と `getIntoArena()` が返すビューは `BufferArena` 上の領域を参照します。Arena を `reset()` したり、クリアしたり、破棄したりすると、そのビューは使えなくなります。
 
 ```cpp
 akkaradb::core::BufferArena arena;
@@ -283,9 +272,11 @@ if (db->getIntoArena(bytes("user:1"), arena, value)) {
 
 ```
 
-非同期リクエストの境界、スレッド間、または独立した API 境界をまたいで値を引き渡す場合は、`std::vector<uint8_t>` にコピーして所有権を移譲するのが安全です。arena を利用したビューのハンドリングは、ライフタイムが明確に閉じているローカルなループ処理や短寿命なリクエスト処理に向いています。
+別のスレッドや後続のリクエストでも値を使うなら、先に `std::vector<uint8_t>` にコピーして渡してください。Arena は、どこで返してよいか分かっている短い処理で使うと扱いやすくなります。
 
 ## フラッシュ、永続化同期、クローズ
+
+閉じる前に、トランザクションを終わらせ、スキャンや履歴のカーソルを破棄してください。`close()` は、それらが保持する処理の終了を待ちます。
 
 ```cpp
 db->forceFlush();
@@ -293,11 +284,11 @@ db->forceSync();
 db->close();
 ```
 
-`forceFlush()` は MemTable を SST にフラッシュし、進行中のフラッシュの完了を待ちます。`forceSync()` は有効な WAL と VersionLog の同期境界を進めます。`close()` は `runtime.forceFlushOnClose` と `runtime.forceSyncOnClose` に従います。呼び出し前にトランザクション、スキャン、履歴イテレーターを破棄してください。クローズはそれらが保持する操作の完了を待ち、クリーンアップ後に検出したエラーを報告します。
+`forceFlush()` は MemTable を SST にフラッシュし、進行中のフラッシュの完了も待ちます。`forceSync()` は有効な WAL と VersionLog を同期します。`close()` 時にどちらを実行するかは、`runtime.forceFlushOnClose` と `runtime.forceSyncOnClose` で決まります。終了処理でエラーを検出した場合は、片付けを試みてから報告します。
 
 ## バージョン履歴（タイムトラベルクエリ）
 
-履歴は既定で無効です。`components.versionLogEnabled = true` にして開くと、`history()` で保持済みの履歴を順に取り出せます。イテレーターの参照は次の要素へ進んだ時点で無効になります。必要なシーケンス番号をコピーしてからカーソルを破棄できます。
+過去の値を読みたい場合は、エンジンを開く前に `components.versionLogEnabled = true` を指定します。既定では履歴を取りません。`history()` を一つ進めると前の項目への参照は無効になるので、後で使うシーケンス番号などはコピーしてください。
 
 ```cpp
 db->put(bytes("profile:1"), bytes("v1"));
@@ -317,15 +308,17 @@ if (firstSeq) {
 }
 ```
 
-ロールバックは現在の先頭に復元用の変更を書き込みます。結果型とクラスタ用の識別子は [VersionLog の使い方](/akkaradb-native/ja/api/low-level/version-log/usage/) を参照してください。
+ロールバックは、復元する値を新しい変更として先頭へ書き込みます。結果をどう読むか、クラスタで何を指定するかは [VersionLog の使い方](/akkaradb-native/ja/api/low-level/version-log/usage/) を参照してください。
 
 ## 大規模データ（Blob 値）の格納
 
-有効な Blob ストレージでは、`blob.thresholdBytes` 以上の値を別ファイルに保存します。キーは通常どおり読み書きします。スタンドアロンの Blob GC は `runBlobGc()` で要求できます。実行には VersionLog が無効であることが必要です。保持中の履歴は以前の Blob を参照する場合があります。[Blob のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/blob/) を参照してください。
+Blob ストレージが有効なら、`blob.thresholdBytes` 以上の値は別ファイルに入ります。公開 API からは、ほかのキーと同じように読み書きできます。
+
+スタンドアロンでは `runBlobGc()` で未参照の Blob の回収を要求できます。過去の履歴が古い Blob を参照することがあるため、回収には VersionLog の無効化が必要です。[Blob のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/blob/) に回収時の条件をまとめています。
 
 ## 統計情報の取得（メトリクス）
 
-`stats()` を呼び出すことで、エンジンの内部カウンタや各サブシステムの状態を表すスナップショット（メトリクス）を取得できます。
+`stats()` を呼ぶと、その時点で取得できるカウンターや構成要素の状態が返ります。たとえば、読み取りが MemTable と SST のどちらで見つかったかを確認できます。
 
 ```cpp
 auto stats = db->stats();
@@ -344,60 +337,59 @@ if (stats.sst.enabled) {
 
 ```
 
-モニタリングやチューニングで特によく参照される主要なフィールドは以下の通りです。
+| フィールド | 何を示すか |
+|---|---|
+| `currentSeq` | 読み取りに使うシーケンスの上限 |
+| `putsTotal`, `removesTotal`, `getsTotal` | 書き込み、削除、読み取りの回数 |
+| `getsMemtableHit`, `getsSstHit`, `getsMiss` | MemTable と SST のヒット数、見つからなかった件数 |
+| `memtable.approxBytes` | MemTable の概算サイズ |
+| `wal.bytesWritten`, `wal.syncsExecuted` | WAL に書いたバイト数と同期の回数 |
+| `sst.fileCount`, `sst.levels` | SST のファイル総数とレベルごとの内訳 |
+| `blob.bytesOnDisk`, `blob.gcCycles` | Blob のディスク上のバイト数と回収処理の回数 |
+| `vlog.indexedEntries`, `vlog.rollbackEntries` | 履歴の索引に載っている件数と、そのうちロールバックの記録数 |
 
-| フィールド | 概要 |
-| --- | --- |
-| `currentSeq` | エンジンの現在の最新シーケンス番号 |
-| `putsTotal`, `removesTotal`, `getsTotal` | 最上位レイヤーでの各操作の実行総数 |
-| `getsMemtableHit`, `getsSstHit`, `getsMiss` | 読み取りパスにおける各コンポーネントのヒット/ミス数 |
-| `memtable.approxBytes` | MemTable がメモリ上で占有している概算バイト数 |
-| `wal.bytesWritten`, `wal.syncsExecuted` | WAL の総書き込みバイト数および fsync 同期の実行回数 |
-| `sst.fileCount`, `sst.levels` | 永続化された SST ファイルの総数および LSM-Tree の現在の階層の深さ |
-| `blob.bytesOnDisk`, `blob.gcCycles` | ディスク上の総 Blob 容量および Blob GC の実行サイクル回数 |
-| `vlog.indexedEntries`, `vlog.rollbackEntries` | バージョン履歴にインデックスされたエントリ数およびロールバック実行数 |
-
-全フィールドの一覧と読み取り方は、[低レベル API の統計情報](/akkaradb-native/ja/api/low-level/stats/) に分けています。
+各項目の見方は [低レベル API の統計情報](/akkaradb-native/ja/api/low-level/stats/) を参照してください。
 
 ## 操作 API リファレンス
 
-| 操作機能 | 実行 API | 挙動・詳細 |
-| --- | --- | --- |
-| オープン | `AkkEngine::open(options)` | エンジンインスタンスを新規作成、または既存のディスクデータから復旧 |
-| データの書込 | `put(key, value)` | 指定したキーで値を永続化、または既存データを上書き |
-| ヒント付書込 | `putHinted(key, value, fp64, miniKey)` | 呼び出し側でフィンガープリント等の計算を済ませているホットパス用の高速化書き込み |
-| トランザクション | `begin(options)`、`tx.end()` | 複数キーを含む変更をコミットします |
-| データの削除 | `remove(key)` | 対象キーに削除マーカー（Tombstone）を論理書き込み |
-| ヒント付削除 | `removeHinted(key, fp64, miniKey)` | フィンガープリント計算済みの最適化された削除操作 |
-| 単一読取 | `get(key)` | キーを検索し、`std::optional<std::vector<uint8_t>>` を返却 |
-| 一括読取 | `getBatch(keys)` | 複数キーを同時検索し、それぞれの結果を `BatchGetResult` 配列で返却 |
-| vector読取 | `getInto(key, out)` | 呼び出し側が所有する既存の vector バッファを再利用してアロケーションを抑える読取 |
-| Arena読取 | `getIntoArena(key, arena, out)` | `BufferArena` のライフタイムに紐づく、アロケーションフリーなビュー（span）を返却 |
-| 存在確認 | `exists(key)` | 対象のキーがアクティブに存在しているかを高速に判定 |
-| 範囲件数 | `count(start, end)` | 指定した半開区間内に含まれる有効なキーの総数をカウント |
-| 範囲スキャン | `scan(arena, start, end)` | 条件にマッチするキー/値の行セットを反復するためのイテレータビューを生成 |
-| 履歴取得 | `history(key)` | VersionLog 有効時、対象キーのすべての変更履歴バージョンの一覧を返却 |
-| 過去時点読取 | `getAt(key, seq)` | 特定のシーケンス番号時点における過去の値をピンポイントで読取 |
-| キー修復 | `rollbackKey(key, seq)` | 単一の特定キーのみを過去の指定シーケンス時点の状態に巻き戻す |
-| 全体修復 | `rollbackTo(seq)` | データベース全体の全データを、指定した過去のシーケンス時点の状態に一括ロールバック |
-| 統計情報 | `stats()` | エンジン内部の各種カウンタやメトリクスを保持する構造体を返却 |
-| メモリ強制同期 | `forceFlush()` | 揮発性の MemTable の内容を、ディスク上の SST ファイルへ即座に強制フラッシュ |
-| ディスク完全同期 | `forceSync()` | WAL や管理メタデータなどの未同期データを物理ディスクへ完全同期（fsync） |
-| 領域回収 | `runBlobGc()` | どのキーからも参照されなくなった孤立 Blob 領域をスキャンしてガベージコレクションを実行 |
-| クローズ | `close()` | エンジンを安全にシャットダウンし、各種ファイルハンドルを解放（複数回呼び出し可） |
+| 操作 | API | できること |
+|---|---|---|
+| 開く | `AkkEngine::open(options)` | エンジンを作るか、既存のデータを復旧して開きます。 |
+| 書く | `put(key, value)` | キーに値を書き込みます。完了を待つ範囲は設定で決まります。 |
+| ヒント付きで書く | `putHinted(key, value, fp64, miniKey)` | 計算済みのキーフィンガープリントなどを使って書きます。 |
+| トランザクション | `begin(options)`、`tx.end()` | 複数キーにまたがる変更をまとめて確定します。 |
+| 削除する | `remove(key)` | キーに削除レコードを書きます。 |
+| ヒント付きで削除する | `removeHinted(key, fp64, miniKey)` | 計算済みのキーフィンガープリントなどを使って削除します。 |
+| 一つ読む | `get(key)` | 見つかった値を `std::optional<std::vector<uint8_t>>` で返します。 |
+| まとめて読む | `getBatch(keys)`、`getBatchInto(keys, out)` | 入力キーと同じ順序で、キーごとの結果を `BatchGetResult` として受け取れます。 |
+| vector で受け取る | `getInto(key, out)` | 呼び出し側の vector を再利用して値を受け取ります。 |
+| Arena で受け取る | `getIntoArena(key, arena, out)` | 呼び出し側の `BufferArena` に置いた値をビューで受け取ります。 |
+| 存在を調べる | `exists(key)` | キーに値があるか調べます。 |
+| 範囲の件数を数える | `count(start, end)` | 半開区間内の有効なキーを数えます。 |
+| 範囲の値を読む | `scan(arena, start, end)` | 範囲内のキーと値を順に取り出します。 |
+| 履歴を読む | `history(key)` | VersionLog が有効なら、保持中の履歴を順に取り出します。 |
+| 過去の値を読む | `getAt(key, seq)` | 指定したシーケンスで読めた値を取得します。 |
+| キーを戻す | `rollbackKey(key, seq)` | スタンドアロンで、そのキーを指定した時点の状態に戻す変更を書きます。 |
+| 変更のあったキーを戻す | `rollbackTo(seq)` | スタンドアロンで、指定位置より後に変わったキーを復元します。 |
+| 統計を取る | `stats()` | エンジンのカウンターと各部の状態を返します。 |
+| フラッシュする | `forceFlush()` | MemTable のフラッシュを実行し、完了を待ちます。 |
+| 同期する | `forceSync()` | 有効な WAL と VersionLog を同期します。 |
+| Blob を回収する | `runBlobGc()` | 参照されなくなった Blob の回収を要求します。 |
+| 閉じる | `close()` | エンジンを閉じ、ファイルなどを解放します。複数回呼べます。 |
 
 ## エラーハンドリングの設計
 
-「対象データが存在しない」といった、アプリケーション層で発生することが期待される正常系の準エラーケースは、例外ではなく一貫して**戻り値のステータス**で表現されます。
+対象が見つからないときは、戻り値を確認します。
 
-* `get()` や `getAt()` などの読取操作は、データ不在時に `std::nullopt` を返します。
-* `getInto()` や `getIntoArena()` は、データ不在時に `false` を返します。
-* 条件に合致するデータがない場合のスキャン（`scan()`）や履歴取得（`history()`）は、クラッシュせず単にイテレーターが要素を返しません。
+- `get()` と `getAt()` は `std::nullopt` を返します。
+- `getInto()` と `getIntoArena()` は `false` を返します。
+- `scan()` と `history()` のイテレーターは、該当する項目がなければ一つも返しません。
 
-一方で、プログラムの不正な利用（ロジックエラー）や、ハードウェア・ストレージ層の致命的な障害は例外（Exception）としてスローされます。
-具体的には、不正な組み合わせの設定オプション、ディスクの満杯や権限不足に伴う I/O 障害、チェックサム不一致（CRCエラー）によるデータ破損の検知、すでに `close()` されたエンジンインスタンスへのアクセス、および「バージョン履歴機能が有効な状態での Blob GC」といったデータ消失リスクのある危険な操作の実行などがこれに該当します。
+無効な設定、I/O の失敗、CRC 不一致などは例外になります。`close()` 済みのエンジンにデータ操作をかけた場合や、VersionLog が有効な状態で Blob を回収しようとした場合も例外です。
 
 ## 最小限の自己完結コード例（スタンドアロン・サンプル）
+
+下の例は、ローカルのデータディレクトリに書き込み、読み取りとスキャン、履歴を試してから終了します。
 
 ```cpp
 #include "akk/engine/AkkEngine.hpp"
