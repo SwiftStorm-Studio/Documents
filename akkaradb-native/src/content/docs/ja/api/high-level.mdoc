@@ -26,8 +26,8 @@ C++ アプリケーションに AkkaraDB Native を組み込み、バイト列�
 |---|---|
 | `akkaradb::AkkaraDB` | `engine::AkkEngine` を所有し、型付きテーブルを開きます。 |
 | `akkaradb::PackedTable<&T::id>` | C++ 構造体を主キーで保存し、型付き CRUD、走査、クエリ、インデックス、参照、結合ヘルパーを提供します。 |
-| `AKKARADB_ENTITY(Type, PrimaryKey, ...)` | 構造体の主キー情報とクエリ用フィールドを登録します。 |
-| `AKKARADB_QUERYABLE(Type, ...)` | `RefTraits` を宣言せず、C++ クエリプロキシ用のフィールドだけを登録します。 |
+| `AKKARADB_REF_ENTITY(Type, PrimaryKey)` | 参照とスキーマ外部キーに使う主キーの型情報を宣言します。 |
+| `PackedTable::QueryView` | C++ のネイティブクエリを保持し、インデックス計画、射影、集約、整列、診断を扱います。 |
 | `akkaradb::Ref<T>` | 別エンティティへの安定した行 ID ベースの参照を保存します。 |
 | `akkaradb::AkkaraDB::Schema` | テーブルと外部キー風のフック動作を登録します。 |
 

@@ -1,0 +1,60 @@
+---
+title: Build and install
+description: Configure AkkaraDB Native, install the C++ SDK, and find the resulting libraries.
+---
+
+## Toolchain and components
+
+The native build requires CMake 4.1 or newer and LLVM Clang with a C++23 standard library. On Windows, use `clang-cl` in a Visual Studio developer shell so it can find the Windows SDK and MSVC libraries. On Linux and macOS, use `clang` and `clang++`. A fresh configure can fetch source dependencies, including Boost.PFR, zstd, Monocypher, and Mbed TLS.
+
+| CMake option | What it controls |
+|---|---|
+| `AKKARADB_BUILD_SHARED_LIBS` | Builds the engine as a shared library by default. |
+| `AKKARADB_BUILD_JNI` | Builds the JNI bridge and requires a JDK. Set it to `OFF` for a C++-only build. |
+| `AKKARADB_BUILD_API_SERVERS` | Builds the API core and selected HTTP, TCP, and gRPC transport libraries. Set it to `OFF` for an embedded-only SDK. |
+| `AKKARADB_BUILD_API_HTTP`, `AKKARADB_BUILD_API_TCP`, `AKKARADB_BUILD_API_GRPC` | Select individual transports when API servers are enabled. At least one is required. gRPC can fetch gRPC and Protobuf during configuration. |
+| `AKKARADB_BUILD_TESTS` | Enables CTest registration for the repository tests. |
+
+## Build the embedded C++ SDK
+
+Run the Windows commands from an x64 Visual Studio developer shell:
+
+```powershell
+cmake --preset windows-clang-cl-release -DAKKARADB_BUILD_JNI=OFF -DAKKARADB_BUILD_API_SERVERS=OFF
+cmake --build --preset windows-clang-cl-release --target akkaradb akkaradb_cluster
+cmake --install builds/windows-clang-cl-release --config Release --component SDK --prefix sdk
+```
+
+On Linux or macOS:
+
+```sh
+cmake -S . -B builds/local-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DAKKARADB_BUILD_JNI=OFF -DAKKARADB_BUILD_API_SERVERS=OFF
+cmake --build builds/local-release --target akkaradb akkaradb_cluster
+cmake --install builds/local-release --config Release --component SDK --prefix sdk
+```
+
+The SDK component includes the Cluster library, so the commands build it alongside the engine. A local database can open with Cluster disabled. If you enable API servers, build the selected API libraries before installing the SDK component.
+
+Native Windows x64 Release builds with Ninja or NMake use `/O2 + ThinLTO + PGO` for the shared engine. The first build uses `lld-link`, `llvm-profdata`, and the LLVM profiling runtime to train on embedded key/value and query benchmarks. The build directory reuses the profile until its inputs change. Use `-DAKKARADB_ENABLE_WINDOWS_PGO=OFF` when you need a regular Release build without profile training.
+
+## Link an application
+
+The installed CMake package exports `AkkaraDB::akkaradb`. Add the SDK prefix to `CMAKE_PREFIX_PATH`. When compiling typed C++ examples against the installed SDK, supply compatible Boost.PFR headers separately. The source build fetches those headers; the SDK install does not bundle them.
+
+```cmake
+find_package(AkkaraDB CONFIG REQUIRED)
+find_path(BOOST_PFR_INCLUDE_DIR NAMES boost/pfr.hpp REQUIRED)
+
+target_compile_features(my_app PRIVATE cxx_std_23)
+target_include_directories(my_app PRIVATE "${BOOST_PFR_INCLUDE_DIR}")
+target_link_libraries(my_app PRIVATE AkkaraDB::akkaradb)
+```
+
+For a shared build, make the engine library visible to the platform loader. On Windows, put the DLL beside the application executable or put the SDK's `bin` directory on `PATH`. Keep the versioned filenames. Applications that enable Cluster or API servers also need the corresponding shared libraries at a location the engine can load. See [Cluster](/akkaradb-native/api/low-level/cluster/usage/) and [API Server](/akkaradb-native/api/low-level/api-server/usage/).
+
+## Artifacts
+
+- On Windows, the build's `bin/` directory contains the versioned DLLs. The SDK places runtime DLLs in `bin/`, import libraries in `lib/`, and headers in `include/`.
+- The shared SDK packaging target is `akkaradb_package_cxx_sdk`. It writes a platform-specific ZIP under `dist/native/<release-version>/`.
+- With JNI enabled, `akkaradb_jni_dist` builds the bridge and copies it to `dist/jni/<release-version>/`. See [Kotlin/JVM integration](/akkaradb-native/jvm/) for library placement and version matching.
+- The [query guide](/akkaradb-native/api/high-level/query/) describes when to use the experimental Clang rewriter. The normal build supports typed C++ queries without the plugin.

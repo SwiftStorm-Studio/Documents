@@ -10,16 +10,15 @@ description: 型付き CRUD、スキャン、インデックス、row id、更�
 ```cpp
 struct User {
     uint64_t id;
+    std::string email;
     std::string name;
     uint32_t age;
 };
 
-AKKARADB_ENTITY(User, id, name, age);
-
 auto users = db->table<&User::id>("users");
 ```
 
-`AKKARADB_ENTITY` は `RefTraits<User>` と query field の両方を登録します。query だけが必要で `Ref<T>` 対応が不要な型では `AKKARADB_QUERYABLE` を使います。
+メンバーポインタから主キーとエンティティ型を決めます。`Ref<User>` やスキーマの外部キーに使う場合は、名前空間スコープで `AKKARADB_REF_ENTITY(User, id)` を宣言します。
 
 ## 主要メソッド
 
@@ -32,7 +31,9 @@ auto users = db->table<&User::id>("users");
 | `remove(pk)` | 行、row-id metadata、index entries を削除します。 |
 | `upsert(pk, fn)` | 読み込み、または default construct した上で primary key を設定し、callback 後に書き込みます。 |
 | `updatePrimaryKey(oldPk, entity)` | 行 ID を保ったまま新しい主キーへ移動します。 |
-| `count()` | table namespace 内の行数を数えます。 |
+| `rowIdOf(pk)`、`primaryKeyOf(rowId)` | 主キーと安定した行 ID の対応を双方向に読みます。 |
+| `getByRowId(rowId)` | 安定した行 ID から現在の行を読みます。 |
+| `count()` | テーブルのキー範囲の行数を数えます。 |
 
 ## スキャン
 
@@ -53,10 +54,11 @@ while (rows.hasNext()) {
 
 ```cpp
 auto byEmail = users.index<&User::email>();
-auto alice = byEmail.find("alice@example.test");
+auto matches = byEmail.find("alice@example.test");
+auto alice = users.findBy<&User::email>("alice@example.test");
 ```
 
-`indexed<&Field>()` は通常のフィールドインデックスを連結して登録するヘルパーです。`prefixIndexed<&Field>()` は `startsWith()` と単純な接頭辞 `like()` のクエリ計画に使う、別の文字列接頭辞インデックスを登録します。
+`indexed<&Field>()` は単一フィールド、`indexed<&First, &Second>()` は複合インデックス、`prefixIndexed<&Field>()` は対応する `starts_with()` 用の文字列プレフィックスを登録します。`collectionIndexed<&Field>()` はベクターに現れる整数・文字列の要素、`collectionIndexed<&Field, &Element::member>()` は各要素の直接メンバーを対象にします。要素の明示等値検索は `queryElement<...>(value)` を使います。
 
 ## 詳細
 
@@ -65,7 +67,7 @@ auto alice = byEmail.find("alice@example.test");
 `put()` は同じ primary key の値を置き換える API です。identity 自体を移動する場合は `updatePrimaryKey()` を使います。
 
 ```cpp
-users.updatePrimaryKey(1, User{10, "Alice Cooper", 31});
+users.updatePrimaryKey(1, User{10, "alice@example.test", "Alice Cooper", 31});
 ```
 
 移動先 primary key は存在してはいけません。安定した row id は保たれるため、`Ref<T>` は引き続き解決できます。
@@ -76,7 +78,7 @@ users.updatePrimaryKey(1, User{10, "Alice Cooper", 31});
 
 prefix index は string-like field 専用で、`findBy<&Field>()` には使われません。`findBy<&Field>(value)` は最初に見つかったエンティティを返し、通常の field index が未登録なら例外を投げます。
 
-index entries は insert、replacement、remove、primary-key update で更新されます。既存行には自動 backfill されません。
+挿入、置換、削除、主キー移動時にインデックス項目を更新します。書き込み側のハンドルでも同じインデックスを登録してください。登録は既存行を自動で追加しません。自動計画はカバレッジを確認して必要に応じてフォールバックし、明示検索は存在するインデックス項目だけを読みます。
 
 ### 更新フック
 
@@ -84,7 +86,7 @@ index entries は insert、replacement、remove、primary-key update で更新�
 
 ```cpp
 users.onUpdate<&User::age>(
-    [](const auto& oldAge, const auto& newAge, const User& oldUser, User& nextUser) {
+    [](uint32_t oldAge, uint32_t& newAge, const User& oldUser, User& nextUser) {
         nextUser.name = oldUser.name;
     }
 );
@@ -104,3 +106,15 @@ struct Account {
 ```
 
 sealed immutable field を replacement 時に変更しようとすると例外を投げます。primary-key field には `Immutable<T>` を使えません。
+
+## 分散インデックス付きテーブル
+
+PARTITIONED Raft、`TWO_PHASE_COMMIT`、`GLOBAL_SNAPSHOT` を設定し、`AkkaraDB::fromEngine()` で開いたデータベースでは、分散インデックス付きテーブルを明示的に開けます。
+
+```cpp
+auto events = db->distributedIndexedTable<&Event::id, &Event::category>("events");
+```
+
+主キーには bool 以外の整数、インデックスには整数または標準の文字列フィールドを使います。行スキーマに ref は含められません。すべての書き込み側で論理名、行スキーマ、フィールド集合をそろえます。行、インデックス項目、安定した行 ID の更新は 1 トランザクションで公開されます。バージョン付き物理名前空間と公開マーカーは型付き API が管理します。その名前空間へエンジン API で直接書き込むと、この管理を経由しません。
+
+既存の通常テーブルを移すには、書き込みを止めて `rebuildDistributedIndexedTable<&Event::id, &Event::category>("source", "events")` を新規の移行先に対して呼びます。取り込みにはトランザクションの上限が適用され、移行先では新しい行 ID が割り当てられます。移行先は取り込み成功時に公開されます。対応する分散計画は[クエリ](/akkaradb-native/ja/api/high-level/query/)を参照してください。

@@ -18,7 +18,7 @@ const double readHitRate =
 
 | フィールド | 意味 |
 |---|---|
-| `currentSeq` | 書き込みに割り当てられた最新のシーケンス番号です。 |
+| `currentSeq` | 読み取り可視性の上限です。`COMMIT_ORDER` では公開済みの位置です。`APPLIED` では未反映のシーケンスを含む場合があります。 |
 | `nodeId` | ローカルまたはクラスタ動作で使われる安定したノード ID です。 |
 | `putsTotal` | 最上位の put 呼び出し総数です。 |
 | `removesTotal` | 最上位の remove 呼び出し総数です。 |
@@ -32,6 +32,12 @@ const double readHitRate =
 
 `getsMemtableHit`、`getsSstHit`、`getsMiss` を `getsTotal` と比較すると、読み取り対象がメモリ上に多いのか、SST に落ちているのか、そもそも存在しないキーが多いのかを判断できます。
 
+## 解決済み設定と書き込み制限
+
+`config` はプリセットや `AUTO` を解決した後の数値を返します。`writeDurability`、`readVisibility`、`sequenceAllocation`、`memtableFlushMode`、`walExecution`、`walSyncPolicy`、`walBackpressure`、`sstCompactionMode` を、各設定の列挙型に対応付けて確認できます。
+
+`backpressure.blockedWrites`、`rejectedWrites`、`timedOutWrites` は、待機、即時拒否、タイムアウトの件数です。`memtableStalls` と `sstStalls` は制限に達した層を区別します。`waitMicrosTotal` と `waitMicrosMax` は累計・最大待機時間です。
+
 ## MemTable 統計
 
 | フィールド | 意味 |
@@ -43,6 +49,9 @@ const double readHitRate =
 | `memtable.removesApplied` | MemTable 内部へ適用された削除マーカー数です。 |
 | `memtable.flushesCompleted` | 完了した MemTable フラッシュ数です。 |
 | `memtable.bytesFlushed` | フラッシュで出力されたバイト数です。 |
+| `memtable.immutableTables` | 保持中のイミュータブル MemTable 数です。 |
+| `memtable.memorySnapshotCompactionsCompleted`、`memtable.memorySnapshotCompactionFailures` | メモリ専用スナップショット世代の統合の完了数と失敗数です。 |
+| `memtable.memorySnapshotCompactionPending`、`memtable.memorySnapshotCompactionLastFailureAtUs` | 統合待ちの有無と、最後の失敗の単調時計マイクロ秒です。 |
 
 `approxBytes` が `thresholdBytesPerShard * shardCount` に近づくほど、フラッシュ圧力が高い状態です。フラッシュ回数が多いのに 1 回あたりのバイト数が小さい場合は、閾値が小さすぎる可能性があります。
 
@@ -57,8 +66,11 @@ const double readHitRate =
 | `wal.batchesFlushed` | グループ化されてフラッシュされたバッチ数です。 |
 | `wal.syncsExecuted` | 物理同期の実行回数です。 |
 | `wal.segmentRotations` | WAL セグメントのローテーション回数です。 |
+| `wal.pendingEntries`、`wal.pendingBytes` | 非同期キューに残っている処理です。 |
+| `wal.inFlightBytes` | ワーカーがキューから取り出して処理中のバイト数です。 |
+| `wal.healthy`、`wal.asyncFailures` | WAL の正常性と非同期 I/O の失敗数です。 |
 
-`SYNC` では `syncsExecuted` が書き込み数に近づきやすくなります。`ASYNC` では、複数書き込みがまとめられるため、`entriesWritten` に対して `batchesFlushed` や `syncsExecuted` が少なくなるのが自然です。
+`stats.config.walExecution` と `walSyncPolicy` を確認してから、バッチ数と同期回数を比較してください。非同期グループコミットは、応答境界が `SYNCED` の構成でも複数の変更を 1 回の同期にまとめます。WAL の非同期処理が失敗した後も `stats()` で障害を調べられます。
 
 ## SST 統計
 
@@ -75,6 +87,7 @@ const double readHitRate =
 | `sst.bytesCompactedIn` | 圧縮処理で読み込まれたバイト数です。 |
 | `sst.bytesCompactedOut` | 圧縮処理で書き出されたバイト数です。 |
 | `sst.l0Stalls` | L0 関連の停止イベント数です。 |
+| `sst.compactionFailures` | バックグラウンドコンパクションの失敗数です。 |
 
 `l0FileCount`、`compactionPending`、`l0Stalls` はまとめて見ます。継続的な書き込み中にこれらが上がり続ける場合、フラッシュ生成に対して圧縮処理が追いついていない可能性があります。
 
@@ -86,6 +99,10 @@ const double readHitRate =
 | `fileCount` | そのレベルのファイル数です。 |
 | `bytes` | そのレベルの保存バイト数です。 |
 | `budgetBytes` | そのレベルの目標サイズ予算です。 |
+
+## Manifest 統計
+
+`manifest.hasCheckpoint` と `lastCheckpointSeq` は、復旧用チェックポイントの有無と位置です。`liveSstCount`、`deletedSstCount`、`sstSealCount` で SST の公開状態を調べられます。`sstBlobRefsComplete` は、公開済み SST の Blob 参照メタデータがすべてそろっているかを示し、`sstReferencedBlobCount` は参照数を示します。
 
 ## Blob 統計
 
@@ -116,7 +133,7 @@ const double readHitRate =
 | `vlog.rollbackEntries` | ロールバック操作で生成されたエントリ数です。 |
 | `vlog.pendingWrites` | まだフラッシュされていない履歴書き込み数です。 |
 | `vlog.pendingBytes` | まだフラッシュされていない履歴ログのバイト数です。 |
-| `vlog.durableBytes` | 永続化済みの履歴ログバイト数です。 |
+| `vlog.durableBytes` | 既知のセグメントに書き込まれたバイト数です。非同期実行の復旧境界は `.akvtail` または検証済みの先頭範囲で決まります。 |
 | `vlog.flushThreadRunning` | 非同期フラッシュスレッドが動作中かどうかです。 |
 | `vlog.recoveryDurationMicros` | 直近 recovery の所要時間です。 |
 | `vlog.recoveredSegmentCount` | 直近 recovery で走査した segment 数です。 |

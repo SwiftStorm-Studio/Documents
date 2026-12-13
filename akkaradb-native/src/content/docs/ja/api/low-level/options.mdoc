@@ -12,8 +12,6 @@ description: akkaradb::engine::AkkEngineOptions の設定リファレンスで�
 ```cpp
 akkaradb::engine::AkkEngineOptions opts;
 opts.paths.dataDir = "data/akkaradb";
-opts.wal.syncMode = akkaradb::engine::wal::WalSyncMode::ASYNC;
-opts.runtime.sstPromoteReads = true;
 
 auto db = akkaradb::engine::AkkEngine::open(std::move(opts));
 ```
@@ -27,6 +25,8 @@ auto db = akkaradb::engine::AkkEngine::open(std::move(opts));
 | `paths.sstDir` | `<dataDir>/sstable` |
 | `paths.manifestPath` | `<dataDir>/manifest.akmf` |
 | `paths.versionLogPath` | `<dataDir>/history.akvlog` |
+| `paths.transactionDir` | `<dataDir>/transactions` |
+| `paths.rollbackJournalPath` | `<dataDir>/rollback-journal.akrb` |
 | `paths.clusterConfigPath` | `<dataDir>/cluster.akcc` |
 | `paths.nodeIdPath` | `<dataDir>/node.id` |
 
@@ -56,15 +56,44 @@ opts.components.sstEnabled = false;
 
 | フィールド | デフォルト | 意味 |
 |---|---:|---|
-| `runtime.writerThreads` | `0` | 書き込み並列度用の予約項目です。`0` はエンジン側の既定挙動です。 |
+| `runtime.writerThreads` | `0` | MemTable と WAL のシャード数の算出に使う書き込みスレッド数のヒントです。 |
 | `runtime.recoverWal` | `true` | 起動時に WAL を再生します。 |
+| `runtime.truncateCorruptWalOnRecovery` | `false` | 破損箇所以降の WAL を物理的に切り詰めます。 |
+| `runtime.ignoreVersionLogSupplementErrors` | `false` | WAL 破損時に VersionLog 補完が失敗しても、有効な WAL の先頭部分で起動します。 |
 | `runtime.recoverSst` | `true` | 起動時に SST メタデータとファイルを復旧します。 |
 | `runtime.pruneWalOnFlush` | `true` | フラッシュ済みチェックポイント以前の WAL を削除対象にします。 |
 | `runtime.forceFlushOnClose` | `true` | `close()` 時に未フラッシュの MemTable をフラッシュします。 |
 | `runtime.forceSyncOnClose` | `true` | `close()` 時に永続化対象を物理同期します。 |
 | `runtime.sstPromoteReads` | `false` | SST でヒットした値を MemTable 側へ昇格し、繰り返し読取を速くします。 |
+| `runtime.generationLayoutEnabled` | `false` | 可変ファイルを `generations/gen-N/` に置き、`current.akgen` で現行世代を選びます。 |
 
 `sstPromoteReads` は読み取り中心の組み込み用途に向いています。ストレージエンジンの読取経路を厳密に検証したいテストでは、無効のままにすると挙動を追いやすくなります。
+
+## 書き込みの応答境界と可視性
+
+`runtime.writePolicy` の既定値は `CUSTOM` です。オプションの初期値では `runtime.writeDurability = SYNCED`、可視性は `COMMIT_ORDER` です。`SAFE` は `SYNCED` と `COMMIT_ORDER`、`BALANCED` は `WRITTEN` と `COMMIT_ORDER` を選びます。`FAST` は WAL 有効時に `ENQUEUED`、無効時に `MEMORY` を選び、可視性は `APPLIED` です。`runtime.visibility.readVisibility` を明示するとプリセットの可視性設定を上書きします。解決後の値は `stats().config` で確認できます。
+
+- `SYNCED` はストレージ同期、`WRITTEN` は WAL バイト列が OS のページキャッシュに届くまで、`ENQUEUED` は非同期 WAL キューに入るまで待ちます。`MEMORY` を使うには WAL を無効にします。
+- `COMMIT_ORDER` は完了済みの連続したシーケンス範囲を公開し、`APPLIED` は MemTable に反映した順に公開します。`runtime.scanConsistency` の既定値は `WEAK_ORDERED` です。スタンドアロンの通常スキャンや範囲件数取得で入力元を固定するには `PINNED_SNAPSHOT` を選びます。
+- `runtime.sequence.allocation` の既定値は `GLOBAL_ATOMIC` です。`THREAD_LOCAL_RANGES` には `APPLIED`、1 より大きい範囲サイズ、Cluster と VersionLog の無効化が必要です。スタンドアロンの Native トランザクションには `GLOBAL_ATOMIC` が必要です。
+- `runtime.backpressure.maxMemtableImmutableTables` と `maxSstL0Files` は既定値 0 で制限なしです。有効時は待機か即時失敗を選べます。待機時間の既定上限は 30,000 ms で、0 を指定すると無期限になります。
+
+`runtime.parallelWriteOrder` の既定値は `APPLY_ORDER` です。`KEY_SEQUENCE` は同じ書き込みストライプをシーケンス確保前に直列化し、`COMMIT_ORDER` と `GLOBAL_ATOMIC` が必要です。`runtime.sequence.commitWindowSize` は 0 で自動、`runtime.backpressure.waitMicros` は既定で 100 µs です。SST のブロッキング制限を有効にする場合は、バックグラウンドコンパクションも有効にします。
+
+## スタンドアロンのトランザクション制限
+
+| `transactions` 配下のフィールド | 既定値 | 意味 |
+|---|---:|---|
+| `maxOpen` | 64 | カーソルが保持している分を含むトランザクションのスナップショット数です。 |
+| `maxLifetimeMs` | 300,000 | セッションの操作やコミット時に検査する期限です。 |
+| `maxWrites` | 65,536 | 1 トランザクションでステージできる異なるキーの数です。 |
+| `maxWriteBytes` | 64 MiB | ステージしたキーと値、および管理用のバイト数です。 |
+| `maxReadSetBytes` | 32 MiB | Serializable の単一キーや範囲の検証情報に使う容量です。 |
+| `maxPinnedBytes` | 512 MiB | 保持した MemTable データを保守的に見積もった上限です。 |
+| `maxTrackedBytes` | 64 MiB | 変更追跡の予算です。超過すると開いているセッションが無効になります。 |
+| `maxJournalBytes` | 256 MiB | 永続トランザクションの redo 保持容量です。 |
+
+永続ストレージを使うスタンドアロンのトランザクションでは `paths.transactionDir` をデータベースと一緒に保持し、使用する WAL や SST の復旧を有効にします。世代レイアウトを使えるのは空のルートか、すでに世代管理されているルートです。従来のフラットなデータディレクトリを使う場合は、明示的に移行する必要があります。
 
 ## MemTable オプション
 
@@ -74,7 +103,11 @@ opts.components.sstEnabled = false;
 | `memtable.expectedConcurrentWriters` | `0` | 自動シャード数を決めるための並行書き込み数ヒントです。 |
 | `memtable.autoShardCountCap` | `128` | 自動シャード数の上限です。 |
 | `memtable.thresholdBytesPerShard` | `64 MiB` | シャードごとの概算フラッシュ閾値です。 |
-| `memtable.backendFactory` | `nullptr` | カスタム MemTable 実装を差し込むためのファクトリです。 |
+| `memtable.flushMode` | `AUTO` | 閾値が正なら `BYTES_PER_SHARD`、0 なら `MANUAL_ONLY` に解決します。 |
+| `memtable.flushInputMode` | `MATERIALIZE_VECTOR` | `STREAMING` を指定すると、SST のフラッシュへイテレーターを渡します。 |
+| `memtable.backendFactory` | `nullptr` | 順序付き MemTable バックエンドのファクトリです。未指定時は SkipList を使います。 |
+| `memtable.backendFactoryWithOptions` | `nullptr` | `memtable.backendOptions` を受け取るファクトリです。両方を指定するとこちらを使います。 |
+| `memtable.backendOptions` | バックエンドの既定値 | バックエンドが対応する世代内のバージョン保持数や、B+Tree の走査方式を調整します。 |
 | `memtable.onFlush` | `nullptr` | 内部用のフラッシュコールバックです。通常の利用者は設定しません。 |
 
 書き込みが多い場合は `thresholdBytesPerShard` を上げるとフラッシュ頻度を下げられます。メモリ制約が強い場合は下げて、`stats.memtable.approxBytes` を監視します。
@@ -83,30 +116,35 @@ opts.components.sstEnabled = false;
 
 | フィールド | デフォルト | 意味 |
 |---|---:|---|
-| `wal.walDir` | 自動導出 | WAL セグメントのディレクトリです。 |
-| `wal.syncMode` | `SYNC` | 永続化モードです。`SYNC`、`ASYNC`、`OFF` があります。 |
+| `paths.walDir` | 自動導出 | WAL セグメントのディレクトリです。 |
+| `wal.syncMode` | `SYNC` | `execution` と `syncPolicy` が `AUTO` の場合に展開する互換設定です。 |
+| `wal.execution` | `AUTO` | 呼び出しスレッドでの `INLINE`、またはワーカーでまとめる `ASYNC` です。 |
+| `wal.syncPolicy` | `AUTO` | 同期を実行する条件を `ALWAYS`、`ON_SYNC_ACK`、`NEVER` から選びます。 |
+| `wal.backpressure` | `BLOCK` | 非同期キューが満杯のとき、待機するか `FAIL_FAST` で失敗させます。 |
 | `wal.shardCount` | `0` | WAL シャード数です。`0` はハードウェアスレッド数ベースの自動選択です。 |
 | `wal.groupN` | `128` | 非同期フラッシュでまとめる最大エントリ数です。 |
 | `wal.groupMicros` | `100` | 非同期フラッシュで待つ最大時間です。 |
 | `wal.groupBytes` | `4 MiB` | 非同期フラッシュでまとめる最大バイト数です。 |
 | `wal.asyncMaxPendingBytes` | `64 MiB` | 非同期 WAL の未同期データ上限です。 |
 
-書き込みごとに fsync 境界を越えたい場合は `SYNC` を使います。短い耐久性ウィンドウを許容してスループットを上げたい場合は `ASYNC` を使います。`OFF` は一時データや制御されたベンチマークに限定してください。
+両方が `AUTO` の場合、`SYNC` は `INLINE + ALWAYS`、`ASYNC` は `ASYNC + ON_SYNC_ACK`、`OFF` は `INLINE + NEVER` に解決します。WAL を無効化するスイッチは `components.walEnabled` です。同期応答 `SYNCED` と `NEVER` の組み合わせはエラーになります。シャード数を明示するときは 1～16 を指定します。`runtime.writerThreads` でそれ以上の値が導出される場合は、`wal.shardCount` を明示してください。[WAL のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/wal/) も参照してください。
 
 ## SST オプション
 
 | フィールド | デフォルト | 意味 |
 |---|---:|---|
-| `sst.sstDir` | 自動導出 | SST ファイルのディレクトリです。 |
+| `paths.sstDir` | 自動導出 | SST ファイルのディレクトリです。 |
 | `sst.maxLevels` | `7` | LSM の最大レベル数です。 |
 | `sst.maxL0Files` | `4` | L0 ファイル数の目安です。増えると圧縮処理の圧力が高まります。 |
 | `sst.l1MaxBytes` | `64 MiB` | Level 1 のサイズ予算です。 |
 | `sst.levelSizeMultiplier` | `10.0` | レベルごとのサイズ拡大倍率です。 |
-| `sst.targetFileSize` | エンジン既定値 | 生成される SST ファイルの目標サイズです。 |
-| `sst.blockSize` | エンジン既定値 | SST 内部のブロックサイズです。 |
-| `sst.bloomBitsPerKey` | エンジン既定値 | Bloom filter の密度です。 |
+| `sst.targetFileSize` | `64 MiB` | 生成される SST ファイルの目標サイズです。 |
+| `sst.blockSize` | `32 KiB` | SST 内部のブロックサイズです。 |
+| `sst.bloomBitsPerKey` | `10` | Bloom filter の密度です。 |
 | `sst.blockCacheBytes` | `64 MiB` | SST ブロックキャッシュの容量です。 |
 | `sst.compactThreads` | `2` | バックグラウンド圧縮スレッド数です。 |
+| `sst.compactionMode` | `AUTO` | `compactThreads = 0` では `DISABLED`、正の値では `BACKGROUND` に解決します。 |
+| `sst.trackBlobReferences` | `true` | SST の Blob 参照を記録します。無効化できるのは Blob 参照を含まない構成です。 |
 | `sst.codec` | `ZSTD` | SST の圧縮形式です。 |
 
 `stats.sst.l0Stalls` が増える場合は、圧縮処理が書き込みに追いついていない可能性があります。読取時のキャッシュ効率を上げたい場合は `blockCacheBytes` を見直します。
@@ -115,19 +153,19 @@ opts.components.sstEnabled = false;
 
 | フィールド | デフォルト | 意味 |
 |---|---:|---|
-| `blob.blobDir` | 自動導出 | Blob ファイルのディレクトリです。 |
-| `blob.thresholdBytes` | エンジン既定値 | このサイズ以上の値を Blob として保存します。 |
+| `paths.blobDir` | 自動導出 | Blob ファイルのディレクトリです。 |
+| `blob.thresholdBytes` | `16 KiB` | このサイズ以上の値を Blob として保存します。 |
 | `blob.codec` | `NONE` | Blob の圧縮形式です。 |
 | `blob.gcOnFlush` | `false` | フラッシュ時に Blob GC を走らせます。 |
 | `blob.gcOnClose` | `false` | クローズ時に Blob GC を走らせます。 |
 
-Blob は大きな値を MemTable や SST 本体から分離するための仕組みです。バージョン履歴と組み合わせる場合、古い履歴が Blob を参照していないことを確認するまで GC の扱いは慎重にしてください。
+Blob は大きな値を別ファイルに保存します。孤立 Blob の回収には VersionLog が無効であることが必要です。[Blob のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/blob/) を参照してください。
 
 ## バージョン履歴オプション
 
 | フィールド | デフォルト | 意味 |
 |---|---:|---|
-| `vlog.logPath` | 自動導出 | バージョン履歴ログのパスです。 |
+| `paths.versionLogPath` | 自動導出 | バージョン履歴ログのパスです。 |
 | `vlog.syncMode` | `ASYNC` | 履歴ログの同期モードです。`SYNC`、`ASYNC`、`BATCHED_SYNC` があります。 |
 | `vlog.groupN` | `128` | まとめてフラッシュする最大エントリ数です。 |
 | `vlog.groupMicros` | `500` | まとめてフラッシュする最大待ち時間です。 |
@@ -135,6 +173,9 @@ Blob は大きな値を MemTable や SST 本体から分離するための仕組
 | `vlog.asyncMaxPendingBytes` | `64 MiB` | 未同期の履歴ログデータ上限です。 |
 | `vlog.writeAdmission` | `SERIAL` | 書き込み admission mode です。`SERIAL`、`PREPARE_PARALLEL`、`PARALLEL` があります。 |
 | `vlog.parallelWriteLanes` | `0` | parallel writer lane 数です。`0` は `PARALLEL` 利用時に hardware 由来の上限付き値を選びます。 |
+| `vlog.serialAppendMode` | `PIPELINED` | `SERIAL` で先行する追加完了を待つ場合は `WAIT_PREVIOUS_APPEND` を選びます。 |
+| `vlog.parallelPendingLimitScope` | `PER_LANE` | `PARALLEL` のキュー容量をレーンごとに適用します。`GLOBAL` では全レーン合計です。 |
+| `vlog.readVisibility` | `COMMIT_ORDER` | 履歴を取得するときの可視性です。`APPLIED` も選択できます。 |
 | `vlog.recoveryMode` | `EAGER` | recovery mode です。`EAGER` または `BACKGROUND` があります。 |
 | `vlog.codec` | `NONE` | VersionLog value codec です。`NONE` または `ZSTD` があります。 |
 | `vlog.zstdCompressionLevel` | `1` | `codec = ZSTD` の場合に、新規 VersionLog record に使う Zstd level です。 |
@@ -191,6 +232,11 @@ TCP 設定:
 | `api.tcpIoBackend` | TCP I/O バックエンドの選択です。 |
 | `api.tcpWorkerThreads` | TCP ワーカースレッド数です。`0` は自動挙動です。 |
 | `api.tcpAcceptQueueLimit` | ワーカー待ちの accepted socket 上限です。 |
+| `api.tcpAcceptQueueTimeoutMs` | ワーカー待ちのタイムアウトです。既定は 60,000 ms です。 |
+| `api.tcpRecvBufferBytes`、`api.tcpSendBufferBytes` | ソケットのバッファーサイズです。0 は OS が選びます。 |
+| `api.tcpPipelineBatchLimit` | 1 回のパイプライン処理でまとめる上限です。既定は 64 です。 |
+| `api.tcpMaxBatchItems` | バッチ操作の項目数上限です。既定は 4,096 です。 |
+| `api.tcpMaxPendingResponseBytes` | 応答の未送信バイト数上限です。既定は 8 MiB です。 |
 | `api.tcpListenBacklog` | OS の listen backlog です。 |
 | `api.tcpReadTimeoutMs` | 読み取りタイムアウトです。 |
 | `api.tcpWriteTimeoutMs` | 書き込みタイムアウトです。 |
@@ -208,6 +254,7 @@ gRPC 設定:
 | `api.grpcMaxPollers` | 最大 poller 数です。 |
 | `api.grpcMaxConcurrentStreams` | HTTP/2 stream の同時実行上限です。 |
 | `api.grpcResourceQuotaBytes` | gRPC resource quota のバイト数です。 |
+| `api.grpcMaxBatchItems`、`api.grpcMaxScanItems`、`api.grpcMaxHistoryEntries` | バッチ、範囲、履歴の項目数上限です。既定はいずれも 4,096 です。 |
 
 TLS 設定:
 
@@ -231,7 +278,7 @@ API サーバーは、`AkkEngine` をプロセス境界や組み込みサービ�
 |---|---|
 | 単体テスト | WAL、Blob、Manifest、SST を無効化します。 |
 | 永続化ありの組み込み DB | `paths.dataDir` を設定し、WAL、Manifest、SST を有効のままにします。 |
-| 書き込みスループット重視 | `wal.syncMode = ASYNC`、WAL グループ設定、未同期バイト数を調整します。 |
+| 書き込みスループット重視 | WAL の非同期実行と応答境界を選び、未処理バイト数を監視します。 |
 | 読み取り中心 | `runtime.sstPromoteReads` を有効化し、SST ブロックキャッシュを調整します。 |
 | 履歴・過去時点読取 | `components.versionLogEnabled` を有効化し、`vlog.syncMode` を明示します。 |
 | 外部公開 | `components.apiEnabled` を有効化し、各通信層の上限値と TLS を設定します。 |

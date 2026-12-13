@@ -85,6 +85,8 @@ For a normal embedded database, set `paths.dataDir`. If individual paths are emp
 | `paths.sstDir` | `<dataDir>/sstable` |
 | `paths.manifestPath` | `<dataDir>/manifest.akmf` |
 | `paths.versionLogPath` | `<dataDir>/history.akvlog` |
+| `paths.transactionDir` | `<dataDir>/transactions` |
+| `paths.rollbackJournalPath` | `<dataDir>/rollback-journal.akrb` |
 | `paths.clusterConfigPath` | `<dataDir>/cluster.akcc` |
 | `paths.nodeIdPath` | `<dataDir>/node.id` |
 
@@ -92,14 +94,16 @@ For a normal embedded database, set `paths.dataDir`. If individual paths are emp
 engine::AkkEngineOptions opts;
 opts.paths.dataDir = "data/akkaradb";
 
-opts.wal.syncMode = engine::wal::WalSyncMode::ASYNC;
+opts.wal.execution = engine::wal::WalExecutionMode::ASYNC;
+opts.wal.syncPolicy = engine::wal::WalSyncPolicy::ON_SYNC_ACK;
+opts.runtime.writeDurability = engine::AkkEngineOptions::WriteDurabilityMode::SYNCED;
 opts.blob.thresholdBytes = 32ULL * 1024ULL;
 opts.runtime.sstPromoteReads = true;
 
 auto db = engine::AkkEngine::open(std::move(opts));
 ```
 
-The default WAL mode is `SYNC`. `ASYNC` improves write throughput by flushing in the background. `OFF` disables WAL writes and should be reserved for temporary data or controlled benchmark scenarios.
+This example groups WAL writes on a background worker while `put()` still waits for synchronization. The default configuration performs WAL writes and sync on the calling thread. See [WAL Architecture](/akkaradb-native/api/low-level/architecture/wal/) for recovery and generation handling.
 
 For the complete option map, including MemTable, SST, Blob, VersionLog, API server, and cluster-related fields, see [Low-Level API Options](/akkaradb-native/api/low-level/options/).
 
@@ -140,34 +144,38 @@ if (db->getInto(bytes("user:1"), out)) {
 
 ## Batches
 
-Batch writes use `AkkEngine::BatchPutEntry`. Entries are still raw byte spans, so the input buffers must stay alive for the duration of the call.
-
-```cpp
-std::array<engine::AkkEngine::BatchPutEntry, 3> entries{{
-    {bytes("user:1"), bytes("Alice")},
-    {bytes("user:2"), bytes("Bob")},
-    {bytes("user:3"), bytes("Carol")},
-}};
-
-db->putBatch(entries);
-```
-
-Batch reads accept a span of key spans and return one result per key:
+Batch reads return one result per input key in input order. Standalone reads capture one visibility snapshot for the whole batch. `getBatchInto()` reuses output buffers where possible and clears the value for a miss.
 
 ```cpp
 std::array<std::span<const uint8_t>, 3> keys{
-    bytes("user:1"),
-    bytes("user:2"),
-    bytes("user:404"),
+    bytes("user:1"), bytes("user:2"), bytes("user:404"),
 };
+std::vector<engine::AkkEngine::BatchGetResult> results;
+db->getBatchInto(keys, results);
+```
 
-auto results = db->getBatch(keys);
-for (const auto& result : results) {
-    if (result.found) {
-        const std::string value = text(result.value);
+Keep the key buffers alive during the call and separate from `results`. An exception can leave the output partly updated.
+
+### Read and write in a transaction
+
+Use `begin()` for atomic multi-key changes in the Native C++ API. The default isolation level is Serializable. `begin({engine::TransactionIsolation::SNAPSHOT_ISOLATION})` selects Snapshot Isolation.
+
+```cpp
+{
+    auto tx = db->begin();
+    if (auto existing = tx.get(bytes("user:1"))) {
+        tx.put(bytes("user:3"), *existing);
+        tx.remove(bytes("user:1"));
+        tx.end();
+    } else {
+        tx.rollback();
     }
 }
 ```
+
+A standalone transaction reads its begin snapshot plus its own staged changes. Both isolation levels validate changes to staged keys. Serializable also validates point reads and range predicates, including phantom insertions. Retry `TransactionConflict` with a fresh session. A `TransactionOutcomeUnknown` indicates that recovery determines the result. Close and reopen the engine before proceeding.
+
+A session is move-only. Use it from one thread at a time and finish sessions and cursors before closing the engine. A standalone transaction scan can retain its captured view after `end()` or `rollback()`. See the [transaction options](/akkaradb-native/api/low-level/options/) and [cluster transaction requirements](/akkaradb-native/api/low-level/cluster/usage/).
 
 ## Key Layout
 
@@ -265,70 +273,41 @@ Use `std::vector<uint8_t>` when values need to cross request, thread, or API bou
 
 ## Flush, Sync, And Close
 
-The engine can be closed explicitly:
-
 ```cpp
 db->forceFlush();
 db->forceSync();
 db->close();
 ```
 
-`forceFlush()` moves MemTable data toward SST storage. `forceSync()` synchronizes durable state such as WAL and version history. `close()` is idempotent and also follows `runtime.forceFlushOnClose` and `runtime.forceSyncOnClose`.
-
-For tests and benchmark fixtures, closing explicitly makes resource lifetime clearer. In production code, treat `forceSync()` as the boundary for writes that must be durable before the next operation continues.
+`forceFlush()` flushes MemTable to SST and waits for queued flushes. `forceSync()` advances the sync boundary of enabled WAL and VersionLog. `close()` follows `runtime.forceFlushOnClose` and `runtime.forceSyncOnClose`. Destroy transaction, scan, and history cursors first. Close waits for active operations and reports errors after best-effort cleanup.
 
 ## Version History
 
-History is disabled by default. Enable `components.versionLogEnabled` before opening the engine:
-
-```cpp
-engine::AkkEngineOptions opts;
-opts.paths.dataDir = "data/history";
-opts.components.versionLogEnabled = true;
-opts.vlog.syncMode = engine::vlog::VLogSyncMode::ASYNC;
-
-auto db = engine::AkkEngine::open(std::move(opts));
-```
-
-After that, each write for a key is recorded in the version log:
+History is off by default. Open with `components.versionLogEnabled = true` to iterate retained versions with `history()`. A cursor entry reference expires on advancement. Copy the sequence you need before destroying the cursor.
 
 ```cpp
 db->put(bytes("profile:1"), bytes("v1"));
 db->put(bytes("profile:1"), bytes("v2"));
 
-auto history = db->history(bytes("profile:1"));
-if (!history.empty()) {
-    const uint64_t firstSeq = history.front().seq;
-
-    auto oldValue = db->getAt(bytes("profile:1"), firstSeq);
-    db->rollbackKey(bytes("profile:1"), firstSeq);
+std::optional<uint64_t> firstSeq;
+{
+    auto history = db->history(bytes("profile:1"));
+    auto first = history.begin();
+    if (!(first == history.end())) {
+        firstSeq = (*first).seq;
+    }
+}
+if (firstSeq) {
+    auto oldValue = db->getAt(bytes("profile:1"), *firstSeq);
+    const auto rollback = db->rollbackKey(bytes("profile:1"), *firstSeq);
 }
 ```
 
-`rollbackKey()` affects one key. `rollbackTo()` rolls the whole engine back to a sequence and has a much wider blast radius. Use it only when the operational semantics are explicit.
-
-When the version log is disabled, `history()` returns an empty vector and point-in-time reads cannot recover previous values.
+Rollback appends a compensating mutation. See [VersionLog Usage](/akkaradb-native/api/low-level/version-log/usage/) for results and cluster revision identifiers.
 
 ## Blob Values
 
-Large values can be moved to Blob storage by setting `blob.thresholdBytes`. Values at or above the threshold are stored as blobs while the key still behaves like a normal key/value entry.
-
-```cpp
-engine::AkkEngineOptions opts;
-opts.paths.dataDir = "data/blob";
-opts.blob.thresholdBytes = 8ULL * 1024ULL;
-
-auto db = engine::AkkEngine::open(std::move(opts));
-db->put(bytes("file:1"), bytes("large payload"));
-```
-
-`runBlobGc()` can reclaim unreferenced blobs:
-
-```cpp
-db->runBlobGc();
-```
-
-Do not run blob GC while version history is enabled. Old versions may still reference previous blob values, and the engine rejects this combination.
+With Blob storage enabled, values at or above `blob.thresholdBytes` are stored in separate files. Reads and writes use the same public key/value API. Standalone Blob GC is requested with `runBlobGc()` and requires VersionLog to be disabled because retained history can reference older blobs. See [Blob Architecture](/akkaradb-native/api/low-level/architecture/blob/).
 
 ## Stats
 
@@ -354,7 +333,7 @@ Useful fields include:
 
 | Field | Meaning |
 |---|---|
-| `currentSeq` | Current engine sequence number |
+| `currentSeq` | Read visibility upper bound |
 | `putsTotal`, `removesTotal`, `getsTotal` | Top-level operation counters |
 | `getsMemtableHit`, `getsSstHit`, `getsMiss` | Read-path hit/miss counters |
 | `memtable.approxBytes` | Approximate in-memory MemTable bytes |
@@ -372,7 +351,7 @@ For the full metrics map and interpretation notes, see [Low-Level API Stats](/ak
 | Open | `AkkEngine::open(options)` | Creates or recovers an engine instance |
 | Write | `put(key, value)` | Stores or replaces a key/value pair |
 | Write with hint | `putHinted(key, value, fp64, miniKey)` | Hot path when the caller already computed key fingerprints |
-| Batch write | `putBatch(entries)` | Writes multiple key/value pairs |
+| Transaction | `begin(options)`, `tx.end()` | Commits a staged set of changes |
 | Delete | `remove(key)` | Writes a tombstone |
 | Delete with hint | `removeHinted(key, fp64, miniKey)` | Deletes with precomputed key fingerprints |
 | Read | `get(key)` | Returns `std::optional<std::vector<uint8_t>>` |
@@ -398,7 +377,7 @@ Expected absence is represented by return values:
 
 - `get()` and `getAt()` return `std::nullopt`.
 - `getInto()` and `getIntoArena()` return `false`.
-- Empty scans and histories produce empty iterators or vectors.
+- Empty scans and histories produce empty iterators.
 
 Invalid use and storage failures are exceptions. Common examples are invalid configuration, I/O failures, corrupt persisted data, CRC mismatches, closed-engine access, and unsafe operations such as blob GC while version history is enabled.
 
@@ -433,7 +412,8 @@ std::string text(const std::vector<uint8_t>& value) {
 int main() {
     engine::AkkEngineOptions opts;
     opts.paths.dataDir = "data";
-    opts.wal.syncMode = engine::wal::WalSyncMode::ASYNC;
+    opts.wal.execution = engine::wal::WalExecutionMode::ASYNC;
+    opts.wal.syncPolicy = engine::wal::WalSyncPolicy::ON_SYNC_ACK;
     opts.components.versionLogEnabled = true;
     opts.blob.thresholdBytes = 32ULL * 1024ULL;
 
@@ -454,9 +434,12 @@ int main() {
         const auto value = row.value;
     }
 
-    auto history = db->history(bytes("user:1"));
-    if (!history.empty()) {
-        auto oldValue = db->getAt(bytes("user:1"), history.front().seq);
+    {
+        auto history = db->history(bytes("user:1"));
+        auto first = history.begin();
+        if (!(first == history.end())) {
+            auto oldValue = db->getAt(bytes("user:1"), (*first).seq);
+        }
     }
 
     db->forceSync();

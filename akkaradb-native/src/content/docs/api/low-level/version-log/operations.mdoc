@@ -26,6 +26,9 @@ VersionLog health is primarily visible through `AkkEngine::stats().vlog`. Stats 
 
 The `akkaradb_vlog_tool` executable validates authoritative VersionLog segments and can rebuild derived sidecar indexes.
 
+
+Run these commands against a stopped engine or a consistent backup. Recovery can truncate interrupted tail data and update sidecar files.
+
 ```text
 akkaradb_vlog_tool validate --log <path> [--json]
 akkaradb_vlog_tool rebuild-indexes --log <path> [--json]
@@ -58,6 +61,10 @@ wal/
 sstable/
 manifest.akmf
 blobs/
+transactions/
+rollback-journal.akrb
 ```
 
 Sidecar `.akvidx` files are useful for faster startup and reads, but they are not the source of truth and can be rebuilt.
+
+With generation layout enabled, preserve the active generation and its `current.akgen` pointer together. Keep any `versionlog-supplement.pending` intent with the WAL directory until recovery completes.

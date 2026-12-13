@@ -12,6 +12,7 @@ Enable the component before opening the engine. `api.bindHost` is required when 
 ```cpp
 #include "akk/engine/AkkEngine.hpp"
 
+#include <iostream>
 #include <utility>
 
 namespace engine = akkaradb::engine;
@@ -30,12 +31,12 @@ int main() {
 
     auto db = engine::AkkEngine::open(std::move(opts));
 
-    // The HTTP listener is running while the engine is open.
+    std::cin.get(); // Keep the listener open until Enter.
     db->close();
 }
 ```
 
-When `api.backends` is empty, the aggregate server starts every transport backend compiled into the current build. In most local builds this means HTTP and TCP. gRPC is included only when the build has the real Protobuf/gRPC backend enabled.
+Build the aggregate with `AKKARADB_BUILD_API_SERVERS` and choose transports with `AKKARADB_BUILD_API_HTTP`, `AKKARADB_BUILD_API_TCP`, and `AKKARADB_BUILD_API_GRPC`. Deploy the aggregate and selected transport libraries from the same Native build. An empty `api.backends` requests every transport compiled into the aggregate. Startup fails if a requested backend cannot be loaded. Set `api.serverBackendPath` for the aggregate, and `api.httpBackendPath`, `api.tcpBackendPath`, or `api.grpcBackendPath` for transport overrides. `api.transportBackendPath` is the shared fallback.
 
 For public or shared environments, prefer explicit backends and TLS. `PLAIN` is convenient for local development, but it should not be treated as a secure deployment default.
 
@@ -43,9 +44,9 @@ For public or shared environments, prefer explicit backends and TLS. `PLAIN` is 
 
 | Transport | Best fit |
 |---|---|
-| HTTP | Manual testing, local tools, scripting, and simple service integration. |
-| TCP | High-throughput clients that can implement AK5 binary framing directly. |
-| gRPC | Typed service clients when the build includes the gRPC backend. |
+| HTTP (7070) | Manual testing, local tools, and scripting with binary bodies and query-string keys. |
+| TCP (7071) | Clients that implement AK1 binary framing, protocol version 1. |
+| gRPC (7072) | Generated clients for the `akkaradb.grpcapi.v1.AkkaraDB` service when the gRPC backend is built. |
 
 All transports expose byte-oriented key/value operations. For first integration work, start with HTTP. Move to TCP or gRPC only when the client needs lower overhead or generated service bindings.
 
@@ -54,10 +55,10 @@ All transports expose byte-oriented key/value operations. For first integration 
 With the server running on `127.0.0.1:7070`, basic operations can be tested with `curl`.
 
 ```powershell
-curl -s -X POST "http://127.0.0.1:7070/v1/put?key=user:1" --data "Alice"
-curl -s "http://127.0.0.1:7070/v1/get?key=user:1"
-curl -s "http://127.0.0.1:7070/v1/ping"
-curl -s -X DELETE "http://127.0.0.1:7070/v1/remove?key=user:1"
+curl.exe --fail -X POST "http://127.0.0.1:7070/v1/put?key=user%3A1" --data-binary "Alice"
+curl.exe --fail "http://127.0.0.1:7070/v1/get?key=user%3A1"
+curl.exe --fail "http://127.0.0.1:7070/v1/ping"
+curl.exe --fail -X DELETE "http://127.0.0.1:7070/v1/remove?key=user%3A1"
 ```
 
 The key is passed through the query string and percent-decoded by the server. The request body for `/v1/put` is stored as the raw value. `/v1/get` returns the raw value bytes or `404` when the key is missing.
@@ -79,12 +80,13 @@ The key is passed through the query string and percent-decoded by the server. Th
 | `GET` | `/v1/history` | `key`, optional `stream` | Returns version history as a binary payload or chunked stream. |
 | `POST` | `/v1/rollbackTo` | `seq` | Rolls the whole engine back to a sequence. |
 | `POST` | `/v1/rollbackKey` | `key`, `seq` | Rolls one key back to a sequence. |
+| `POST` | `/v1/rollbackToDetailed`, `/v1/rollbackKeyDetailed` | As above, plus optional `execution`, `conflict` | Returns an operation ID and per-item outcomes. |
 | `POST` | `/v1/batchPut` | binary body | Stores multiple key/value entries. |
 | `POST` | `/v1/batchGet` | binary body | Returns one result per key. |
 | `POST` | `/v1/forceSync` | none | Forces durable state synchronization. |
 | `POST` | `/v1/forceFlush` | none | Flushes MemTable state toward SST storage. |
 | `POST` | `/v1/runBlobGc` | none | Runs Blob garbage collection. |
-| `GET` | `/v1/stats` | none | Returns a compact binary stats snapshot. |
+| `GET` | `/v1/stats` | optional `format=json` | Returns compact binary stats or standalone stats JSON. |
 
 `putHinted` and `removeHinted` are hot-path endpoints for callers that already computed key fingerprints. Most clients should start with `put` and `remove`.
 
@@ -122,6 +124,12 @@ The response status values match the TCP status enum: `0x00` is OK, `0x01` is no
 
 Use streaming when the client can process rows incrementally and does not need the whole response buffered before it starts work. The wire format is described in [API Server Architecture](/akkaradb-native/api/low-level/architecture/api-server/#http-streaming).
 
+## Standalone Transactions
+
+`POST /v1/transaction/begin` accepts an empty body for Serializable or a single byte with value `1` for Snapshot Isolation. Convert the 16-byte response to 32 hex digits. Send those digits in `X-Akkara-Transaction` with the dedicated `/v1/transaction/` routes. For example, stage a value with `POST /v1/transaction/put?key=user%3A1`, then send `POST /v1/transaction/commit` with the same header. To abandon a session, send `POST /v1/transaction/rollback`.
+
+Treat the handle as a bearer credential. The session can outlive a connection until completion or expiry. `GET /v1/transaction/active` reports whether the handle is active. It cannot determine a previous commit outcome. See [transaction wire details](/akkaradb-native/api/low-level/architecture/api-server/#standalone-transactions) for status and frame mappings.
+
 ## TLS And Exposure
 
 API server TLS is controlled by `api.transportMode` and `api.tls`. The same transport mode applies to enabled API transports.
@@ -136,8 +144,12 @@ opts.api.tls.verifyPeer = true;
 
 Bind to `127.0.0.1` for local development. Bind to `0.0.0.0` or an external interface only after choosing TLS, request limits, and an operational access model deliberately.
 
+The low-level transport defaults to TLS. HTTP and TCP use the PSK path when the certificate pair is absent or incomplete. Configure your own pre-shared key to avoid the built-in PSK parameters. For gRPC, supply the certificate and private key to enable TLS. When both certificate paths are empty, gRPC uses insecure credentials even when TLS is selected in the options.
+
 ## Error Handling
 
 Expected absence is not an exception. HTTP `GET` returns `404` for a missing key; TCP and gRPC return the equivalent not-found status.
 
 Malformed requests, invalid payloads, storage failures, and closed-engine access are errors. HTTP returns `400` for malformed requests, `404` for unknown routes or missing keys, and `500` when the underlying engine operation throws.
+
+Cluster routing errors carry a structured target and outcome and use their own status mapping. Inspect the result before retrying a mutation. A lost response can leave an admitted operation applied. Server-side session handles apply to standalone engines. Native Cluster transaction and request-ID APIs are documented under [Cluster Architecture](/akkaradb-native/api/low-level/architecture/cluster/).

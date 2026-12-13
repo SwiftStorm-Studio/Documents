@@ -18,7 +18,7 @@ opts.vlog.syncMode = akkaradb::engine::vlog::VLogSyncMode::BATCHED_SYNC;
 auto db = akkaradb::engine::AkkEngine::open(std::move(opts));
 ```
 
-When `paths.dataDir` is set, `paths.versionLogPath` is derived as `<dataDir>/history.akvlog`. If you set `opts.vlog.logPath` directly, it overrides the derived path.
+With `paths.dataDir` set, an empty `paths.versionLogPath` resolves to `<dataDir>/history.akvlog`. Set `opts.paths.versionLogPath` to choose a separate location.
 
 ## Choose Durability
 
@@ -27,7 +27,7 @@ VersionLog and WAL are separate components. A durable latest-value path does not
 | Mode | Behavior | Typical use |
 |---|---|---|
 | `SYNC` | Writes and durability-syncs each VersionLog entry before returning. | Strongest history durability, lower write throughput. |
-| `ASYNC` | Updates the readable history immediately and flushes the file through a background worker. | Higher throughput when a small history durability window is acceptable. |
+| `ASYNC` | Submits asynchronous appends. History visibility follows mutation publication, and storage sync can follow later. | Workloads that allow a history durability window. |
 | `BATCHED_SYNC` | Uses the background worker, then durability-syncs grouped batches. | Balanced mode for durable history without one sync per write. |
 
 `groupN`, `groupMicros`, and `groupBytes` control async and batched flush grouping. `asyncMaxPendingBytes` limits queued history bytes and can apply backpressure to writers.
@@ -75,7 +75,7 @@ opts.vlog.parallelPendingLimitScope =
 
 ## Read Key History
 
-Every successful write appends a `VersionEntry` for the key.
+Ordinary writes add a version record for the key. Async modes can return while the record is pending.
 
 ```cpp
 db->put(bytes("profile:1"), bytes("v1"));
@@ -91,7 +91,9 @@ for (const auto& entry : history) {
 }
 ```
 
-`history(key)` returns entries ordered by sequence number. If VersionLog is disabled or the key has no history, it returns an empty vector.
+`history(key)` returns entries ordered by sequence number. If VersionLog is disabled or the key has no history, the generator yields no entries.
+
+`history()` captures its read view at the call and yields entries lazily through `ArenaGenerator<VersionEntry>`. An entry reference expires on advancement, so copy data that must outlive it. Iteration can report an error after yielding a prefix. Destroy the cursor before calling `close()`.
 
 ## Interpret Version Entries
 
@@ -107,55 +109,61 @@ Treat `seq` as the stable history cursor. Wall-clock time is metadata; it is not
 
 ## Read At A Sequence
 
-`getAt(key, seq)` returns the latest historical value whose sequence is less than or equal to `seq`.
+`getAt(key, seq)` finds the last historical value at or below `seq` in a standalone engine.
 
 ```cpp
 db->put(bytes("profile:1"), bytes("v1"));
-auto h1 = db->history(bytes("profile:1"));
+std::optional<uint64_t> firstSeq;
+{
+    auto history = db->history(bytes("profile:1"));
+    auto first = history.begin();
+    if (!(first == history.end())) {
+        firstSeq = (*first).seq;
+    }
+}
 
 db->put(bytes("profile:1"), bytes("v2"));
-
-auto previous = db->getAt(bytes("profile:1"), h1.front().seq);
-if (previous) {
-    // previous == "v1"
+if (firstSeq) {
+    auto previous = db->getAt(bytes("profile:1"), *firstSeq);
 }
 ```
 
-If the matching historical entry is a tombstone, `getAt()` returns `std::nullopt`. If VersionLog is disabled, it also returns `std::nullopt`.
+`getAt()` returns `std::nullopt` for a missing historical value, a selected tombstone, or a disabled VersionLog. In Cluster, `getAt(key, Revision{streamId, seq})` also checks the revision stream. Use `revisionStreamId(key)` to identify the current public stream.
 
 ## API Semantics
 
 | API | VersionLog disabled | Missing key or no visible value | Closed engine |
 |---|---|---|---|
-| `history(key)` | Empty vector | Empty vector | Throws |
+| `history(key)` | Empty generator | Empty generator | Throws |
 | `getAt(key, seq)` | `std::nullopt` | `std::nullopt` | Throws |
 | `rollbackKey(key, seq)` | Throws | Writes a tombstone if no older value exists | Throws |
 | `rollbackTo(seq)` | Throws | Skips keys already at or before the target | Throws |
 
-The rollback APIs are write APIs. They reserve new sequence numbers, append WAL and VersionLog records when enabled, update MemTable, and ship through Cluster when replication is enabled.
+Rollback appends compensating changes through the write path with new sequence numbers. A target older than retained history can report `PERMANENT_FAILURE`.
 
 ## Roll Back One Key
 
-`rollbackKey(key, targetSeq)` writes a new record that restores the key to its state at `targetSeq`.
+`rollbackKey(key, targetSeq)` restores a single key in a standalone engine. It writes a tombstone when the key was absent at the target.
 
 ```cpp
-auto history = db->history(bytes("profile:1"));
-if (!history.empty()) {
-    db->rollbackKey(bytes("profile:1"), history.front().seq);
+if (firstSeq) {
+    const auto result = db->rollbackKey(bytes("profile:1"), *firstSeq);
+    if (!result.complete()) {
+        for (const auto& item : result.items) {
+            const auto status = item.status;
+            const auto& message = item.message;
+        }
+    }
 }
 ```
 
-Rollback is not an in-place rewrite of the history file. It appends a new engine mutation, marks the VersionLog entry with the rollback flag, and preserves the previous history.
+`RollbackResult` contains an operation ID and per-key `APPLIED`, `DEFERRED`, `CONFLICT`, or `PERMANENT_FAILURE` outcomes. `complete()` checks whether every returned item was applied.
 
 ## Roll Back All Changed Keys
 
-`rollbackTo(targetSeq)` scans VersionLog history and restores every key whose latest known version is newer than `targetSeq`.
+`rollbackTo(targetSeq)` finds keys changed after the target in a standalone engine and restores each through a new mutation. Cluster requires a `Revision` for one key and a `ClusterCheckpoint` from `createClusterCheckpoint()` for a multi-stream restore. A cluster rollback can return a partially applied result.
 
-```cpp
-db->rollbackTo(checkpointSeq);
-```
-
-Use this carefully. It creates new writes for all affected keys, and in cluster mode those rollback writes are shipped through the replication runtime.
+`RollbackOptions::execution` defaults to `IMMEDIATE` and also offers `IMMEDIATE_AND_DEFER_FAILED` and `NEXT_STARTUP`. Deferred work is stored at `paths.rollbackJournalPath` and a worker resumes it after startup. The default `FAIL_IF_CHANGED` reports `CONFLICT` if the key has advanced since planning. Choose `OVERWRITE_LATEST` to apply the historical state over that newer head.
 
 ## Sync And Close
 

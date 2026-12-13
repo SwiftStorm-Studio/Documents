@@ -1,110 +1,83 @@
 ---
 title: Ref And Join
-description: Row-id references, lazy resolution, dirty ref flushes, typed join views, and query bytecode boundaries.
+description: Stable row references, snapshot-aware reads, and native JOIN operators.
 ---
 
-`Ref<T>` is the high-level reference type. It stores enough information to resolve another entity by stable row id or primary key, and it can lazily load the referenced value through a table binding.
+## Bind A Reference
 
-## Reference Traits
-
-Referenced types need `RefTraits<T>`. `AKKARADB_ENTITY` generates it.
+`Ref<T>` can resolve an entity by its primary key or stable row ID. Register the referenced type with `AKKARADB_REF_ENTITY(Type, PrimaryKey)` at namespace scope. Connect the field to its target table with `bindRef()` or open both tables through the same [schema](/akkaradb-native/api/high-level/schema/).
 
 ```cpp
 struct Author {
     uint64_t id;
     std::string name;
 };
+AKKARADB_REF_ENTITY(Author, id);
 
-AKKARADB_ENTITY(Author, id, name);
-```
-
-## Store A Reference
-
-```cpp
 struct Post {
     uint64_t id;
+    uint64_t authorId;
     akkaradb::Ref<Author> author;
     std::string title;
 };
 
-AKKARADB_ENTITY(Post, id, author, title);
-
+auto authors = db->table<&Author::id>("authors");
+auto posts = db->table<&Post::id>("posts");
+posts.bindRef<&Post::author>(authors);
 authors.put({1, "Alice"});
-posts.put({100, akkaradb::ref<Author>(1), "Hello"});
+posts.put({100, 1, akkaradb::ref<Author>(1), "Hello"});
+
+if (auto post = posts.get(100)) {
+    auto name = post->author->name;
+}
 ```
 
-When the table or schema has a binding for `Author`, the ref can resolve lazily.
+A persisted ref follows the stable row ID through `authors.updatePrimaryKey(1, Author{10, "Alice Cooper"})`. A plain `authorId` remains an ordinary stored value unless an application or foreign-key action changes it. A ref built from an entity value is dirty and can trigger a write to the target before writing its owner. Keep the binding tables and engine available for lazy resolution.
+
+### Reference State
+
+| Method or state | Meaning |
+|---|---|
+| `id()` | Returns the known key or resolves a row ID through the binding. |
+| `rowId()`, `hasRowId()` | Resolve a row ID if needed, or test whether the ref already carries one. |
+| `loaded()` | A materialized value is cached. A ref already loaded in the query keeps that value. |
+| `dirty()` | A value supplied to the ref still needs to be flushed through its binding. |
+| `attached()` | A binding is available for key, row-ID or value lookup. |
+
+## Read References Within A Query
+
+A row-bound ref resolves the mapping and target at the source query's read cut, with bounded caching of hits and misses. Cross-engine refs cannot resolve through that snapshot. A missing target is reported when accessed. `query::prefetchRefs(refs)` warms the active cache for a contiguous range of refs to one type and deduplicates the row IDs and target keys. It leaves the refs unloaded.
 
 ```cpp
-auto post = posts.get(100);
-auto name = post->author->name;
+auto names = posts.query().select([](const Post& post) {
+    return akkaradb::query::refField<&Author::name>(post.author);
+}).toVector();
 ```
+
+`refField()` returns an owned scalar, enum or string. For a supported BinPack layout it can read just that field from the encoded row in the active context. Other layouts use the decoded target. This access crosses a table boundary, so ordinary local field bounds and index planning do not describe the ref dereference.
 
 ## Joins
 
-Joins are typed read views over scans and lookups.
-
 ```cpp
-auto rows = posts
-    .join<&Post::author>(authors)
-    .where([](const Post& post, const Author& author) {
-        return author.name == "Alice";
-    })
-    .toVector();
+auto titles = posts.joinOn<&Post::authorId, &Author::id>(
+    authors, [](const Post& post, const Author& author) {
+        return !post.title.empty() && author.name == "Alice";
+    }
+).select([](const Post& post, const Author& author) {
+    return std::pair{post.title, author.name};
+}).toVector();
 ```
 
-Plain-field joins specify both sides.
+Both input tables must belong to the same engine and stay alive until the query finishes. Standalone JOINs share one `GLOBAL_ATOMIC` read snapshot. Supported cluster JOINs hold read-only 2PC reservations for discovered ranges and points. Conflicts or expiry can fail the query. A caller's separately opened transaction does not supply staged writes to the JOIN.
 
-```cpp
-auto rows = posts.join<&PlainPost::authorId, &Author::id>(authors).toVector();
-```
-
-Each join row contains the left `Entry` and the decoded right entity. `where()`, `first()`, `any()`, `count()`, and `toVector()` are evaluated in the join view.
-
-## Practical Rules
-
-Use `Ref<T>` when the owner row should keep following the same logical target across primary-key changes. Use a plain foreign-key field when you only need to store and compare a visible key.
-
-Use `join<&RefField>(right)` for ref fields and `join<&LeftField, &RightField>(right)` for plain fields. For large relation-heavy workloads, model hot lookup paths with explicit indexes or application-level materialized views.
-
-## Advanced
-
-### Ref States
-
-| State | Meaning |
+| Method | Behavior |
 |---|---|
-| key known | `id()` can return without row-id lookup. |
-| row id known | `rowId()` can return or resolve through metadata. |
-| loaded | `operator->` and `operator*` can access the value. |
-| dirty | The referenced value should be written before the owner is stored. |
-| attached | A table binding is available for lazy resolution. |
+| `join(right, predicate)` | Inner join. The predicate and downstream selectors receive the left and right entities. |
+| `joinOn<&L::field, &R::field>(right[, residual])` | Inner equality join with an optional residual. Supported equal-type integral or string keys can use a right primary key or covered secondary index. |
+| `leftJoin(right, predicate)` | Includes unmatched left rows; downstream receives an optional right entity. |
+| `rightJoin(right, predicate)`, `fullJoin(right, predicate)` | Include unmatched right rows, or both sides. The right and full forms accept a matched-right-key byte budget, 8 MiB by default. |
+| `semiJoin(right, predicate)`, `antiJoin(right, predicate)` | Return only left rows, with or without a right match respectively. Stop testing the right side at the first match. |
 
-Creating a `Ref<T>` from a full entity marks it dirty. `PackedTable::put()` flushes dirty refs before writing the owning entity.
+Matches are left-major and retain right primary-key order within each left row. An unmatched right tail is in right primary-key order. JOIN filters and slices apply in call order. Eligible AOT inner join lambdas can supply an indexable leading equality; other predicates run through a nested-loop path when lookup is unavailable.
 
-### Primary-Key Changes
-
-Refs are stable across primary-key changes because the table maintains `pk2row` and `row2pk` metadata.
-
-```cpp
-authors.updatePrimaryKey(1, Author{10, "Alice Cooper"});
-```
-
-An existing `Ref<Author>` can still resolve through the row id after the visible primary key changes.
-
-### Join Execution Shape
-
-| Join form | Cost shape |
-|---|---|
-| `join<&RefField>(right)` | Left scan plus right row-id lookup. |
-| `join<&LeftField, &RightPk>(right)` | Left scan plus right primary-key lookup. |
-| `join<&LeftField, &RightField>(right)` | Left scan plus right scan for matching fields. |
-
-Join helpers do not install a native join engine plan. They are view-level helpers over table scans and lookups.
-
-### Query And Bytecode Boundaries
-
-Lazy `Ref<T>` resolution is normal C++ behavior. A predicate such as `post.author->name == "Alice"` crosses from one table into another and cannot be represented as a local raw-row field load.
-
-In the Clang plugin bytecode rewrite path, `PackedTable::query(lambda)` with a `Ref<T>` crossing is emitted as an owned `HostCallBool` descriptor. That preserves normal lazy resolution, but it disables raw row evaluation for that predicate.
-
-`BytecodeQueryView::where(lambda)` leaves `Ref<T>` crossings as decoded predicate filters because `where` descriptors must be bytecode-composable. Explicit `join(...).where([](const Left&, const Right&) { ... })` keeps the existing two-entity predicate semantics and is not rewritten into local row bytecode.
+Explicitly request a buffered inner equality join using `akkaradb::query::JoinOptions{akkaradb::query::JoinAlgorithm::hash}` or `sortMerge` as the second argument to `joinOn()`. The optional residual becomes the third argument. Both strategies use a default 8 MiB retained-buffer budget and preserve residual order and downstream early termination. Unsupported layouts, exhausted setup budgets and cluster reads fall back to nested loops on the same read cut.

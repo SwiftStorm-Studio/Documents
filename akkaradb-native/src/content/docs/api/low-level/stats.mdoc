@@ -18,7 +18,7 @@ const double readHitRate =
 
 | Field | Meaning |
 |---|---|
-| `currentSeq` | Latest engine sequence number assigned to writes. |
+| `currentSeq` | Read visibility upper bound. Under `COMMIT_ORDER` it tracks the published frontier. Under `APPLIED`, reserved sequences can leave holes. |
 | `nodeId` | Stable node id used by local or clustered operation. |
 | `putsTotal` | Total successful top-level put calls. |
 | `removesTotal` | Total top-level remove calls. |
@@ -32,6 +32,12 @@ const double readHitRate =
 
 The top-level read counters let you estimate whether the working set is mostly in memory, mostly in SST, or missing. Compare `getsMemtableHit`, `getsSstHit`, and `getsMiss` against `getsTotal`.
 
+## Resolved Configuration and Backpressure
+
+`config` exposes resolved numeric settings after presets and `AUTO` are expanded. It includes `writeDurability`, `readVisibility`, `sequenceAllocation`, `memtableFlushMode`, `walExecution`, `walSyncPolicy`, `walBackpressure`, and `sstCompactionMode`.
+
+`backpressure.blockedWrites`, `rejectedWrites`, and `timedOutWrites` distinguish waiting, immediate rejection, and timeout. `memtableStalls` and `sstStalls` identify the saturated layer. `waitMicrosTotal` and `waitMicrosMax` report accumulated and longest waits.
+
 ## MemTable Stats
 
 | Field | Meaning |
@@ -43,6 +49,9 @@ The top-level read counters let you estimate whether the working set is mostly i
 | `memtable.removesApplied` | Tombstones applied to MemTable internals. |
 | `memtable.flushesCompleted` | Completed MemTable flushes. |
 | `memtable.bytesFlushed` | Bytes emitted through flushes. |
+| `memtable.immutableTables` | Number of retained immutable MemTables. |
+| `memtable.memorySnapshotCompactionsCompleted`, `memtable.memorySnapshotCompactionFailures` | Completed or failed consolidation of memory-only snapshot generations. |
+| `memtable.memorySnapshotCompactionPending`, `memtable.memorySnapshotCompactionLastFailureAtUs` | Pending consolidation and the last failure time in monotonic microseconds. |
 
 `approxBytes` rising toward `thresholdBytesPerShard * shardCount` indicates flush pressure. A high flush count with low bytes per flush can mean thresholds are too small for the workload.
 
@@ -57,8 +66,11 @@ The top-level read counters let you estimate whether the working set is mostly i
 | `wal.batchesFlushed` | Grouped WAL batches flushed. |
 | `wal.syncsExecuted` | Physical sync calls executed. |
 | `wal.segmentRotations` | WAL segment rotations. |
+| `wal.pendingEntries`, `wal.pendingBytes` | Async work still queued. |
+| `wal.inFlightBytes` | Bytes dequeued and being processed by a flusher. |
+| `wal.healthy`, `wal.asyncFailures` | Writer health and async I/O failures. |
 
-For `SYNC` durability, `syncsExecuted` should track writes more closely. For `ASYNC`, grouped flushes should reduce sync frequency while increasing batch size.
+Read `stats.config.walExecution` and `walSyncPolicy` when interpreting batch and sync counts. Async group commit can share a sync boundary even when each write requires a `SYNCED` acknowledgement. `stats()` remains available for diagnosis after an async WAL failure.
 
 ## SST Stats
 
@@ -75,6 +87,7 @@ For `SYNC` durability, `syncsExecuted` should track writes more closely. For `AS
 | `sst.bytesCompactedIn` | Bytes read by compaction. |
 | `sst.bytesCompactedOut` | Bytes written by compaction. |
 | `sst.l0Stalls` | L0-related stall events. |
+| `sst.compactionFailures` | Background compaction failures. |
 
 Watch `l0FileCount`, `compactionPending`, and `l0Stalls` together. If they climb under sustained writes, the compaction side is not keeping up with flush production.
 
@@ -86,6 +99,10 @@ Each `sst.levels` entry has:
 | `fileCount` | Files in that level. |
 | `bytes` | Bytes stored in that level. |
 | `budgetBytes` | Target byte budget for the level. |
+
+## Manifest Stats
+
+`manifest.hasCheckpoint` and `lastCheckpointSeq` report the recovery checkpoint. `liveSstCount`, `deletedSstCount`, and `sstSealCount` describe SST publication state. `sstBlobRefsComplete` indicates whether all live SSTs have reference metadata, and `sstReferencedBlobCount` reports the referenced Blob count.
 
 ## Blob Stats
 
@@ -116,7 +133,7 @@ Compare `bytesUncompressed` and `bytesOnDisk` when compression is enabled. `gcCy
 | `vlog.rollbackEntries` | Entries produced by rollback operations. |
 | `vlog.pendingWrites` | Version-log writes not yet flushed. |
 | `vlog.pendingBytes` | Pending version-log bytes. |
-| `vlog.durableBytes` | Bytes durable in the version log. |
+| `vlog.durableBytes` | Bytes accounted in recovered or known-written segments. In live async operation, recovery remains bounded by `.akvtail` or the validated active prefix. |
 | `vlog.flushThreadRunning` | Whether the async flush thread is running. |
 | `vlog.recoveryDurationMicros` | Last recovery duration in microseconds. |
 | `vlog.recoveredSegmentCount` | Segments scanned during the last recovery. |

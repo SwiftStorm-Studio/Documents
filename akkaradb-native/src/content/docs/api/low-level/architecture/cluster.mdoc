@@ -1,253 +1,107 @@
 ---
 title: Cluster Architecture
-description: Runtime parts, routing, replication flow, wire format, and limitations of AkkEngine Cluster.
+description: Native placement, replication, failover, routing, consistent reads, and recovery.
 ---
 
-Use this page when you need to understand how the cluster runtime works internally. For configuration and startup examples, see [Cluster Usage](/akkaradb-native/api/low-level/cluster/usage/).
+[Cluster Usage](/akkaradb-native/api/low-level/cluster/usage/) covers startup and identity. This page explains which node or logical group owns a decision, what makes the decision durable, and what callers can observe during failure.
 
-## Runtime Parts
+## Placement And Authority
 
-The cluster runtime has three main parts:
+The native engine loads the Cluster backend, passes it a validated `ClusterConfig` and runtime options, and supplies callbacks for reads, writes, recovery and snapshots. A write coordinator applies the rules for the configured placement. The core and backend must come from a compatible build.
 
-| Part | Responsibility |
+| Placement | Data layout | Write authority |
+|---|---|---|
+| `STANDALONE` | Local storage | Local engine |
+| Non-Raft `MIRROR` | Full replica on each data node | One configured data Primary |
+| Raft `MIRROR` | Full replica on each data node | Data Raft leader |
+| `PARTITIONED` | Full copies on ranked holders | Key owner in non-Raft. In Raft, the leader of the key's stable logical partition |
+| `STRIPE` | Data and optional parity shards, or RAID.10 mirror pairs | Per-key owner or eligible failover owner, with metadata-Raft quorum and fenced mutations |
+
+PARTITIONED Raft has a placement group and a separate group per logical partition. STRIPE uses a metadata Raft group for authoritative placement and value metadata. A surviving metadata quorum and recoverable data shards are separate requirements. For example, RAID.0 requires every shard, whereas RAID.10 can reconstruct each logical shard from either copy. With `DATA_SHARDS` or `ALL_SHARDS`, STRIPE writes require the selected shard completion policy as well as metadata authority.
+
+The `AKC1` config holds the cluster ID, advertised endpoints, placement and membership policies, and acknowledgement settings. Runtime paths, identity pins and overrides stay local. `hostId` and `siteId` model correlated failures. Quorum constraints apply per data, placement or metadata group. The availability report separates data survival from quorum survival and derives both from configuration. For example, a 2+1 voter split can keep a copy after either site fails, and can lose the majority when the two-voter site fails.
+
+`ClusterConfig::save()` validates the configuration and writes it atomically. On load, the version-1 header, length, CRC, and decoded configuration must validate. Node IDs must be unique and nonzero. Hosts cannot contain whitespace or control characters, and duplicate replication endpoints fail validation. Endpoint comparison folds ASCII host-name case and trailing DNS dots. It does not resolve aliases. Older pre-release configs can be incompatible even with the same magic and version. Plan an upgrade with a compatibility check before reusing existing cluster state.
+
+## Acknowledgements And Failover
+
+| Mode | Completion boundary |
 |---|---|
-| `ClusterConfig` | Durable membership, placement mode, node capabilities, data/API ports, replication ports, and acknowledgement policy. |
-| `ClusterManager` | Chooses the local runtime role from explicit startup options and records cluster breadcrumbs. |
-| `ClusterRuntime` | Installs a replication server on a primary node or a replication client on a replica node. |
+| `ASYNC` | The owner completes locally under its storage policy and asynchronous replication follows. |
+| `PRIMARY_ACK` | Non-Raft owner replication uses the configured write consistency and ACK stage. |
+| `RAFT_QUORUM` | Acknowledged-preserving writes require data-quorum commit and durable local application. `ALLOW_ACKNOWLEDGED_LOSS` permits local journal acknowledgement before quorum commit. |
 
-When the node starts as `PRIMARY`, it listens on the configured replication port and ships local write records and blob payloads to connected replicas. When the node starts as `REPLICA`, it connects to the configured primary, receives frames, and applies records through engine callbacks.
+For non-Raft ACKs, `RECEIVED` means receipt, `APPLIED` means application, and `DURABLE` requires a successful storage synchronization. Reconnect advertises applied progress. Durability needs an explicit confirmation after sync, including after a snapshot. `WriteConsistency` can use the legacy ACK policy, wait locally, wait for one or a quorum of replicas, or require all configured targets. `AVAILABLE_REPLICAS` is the RAID.1 rule. All live ACK targets participate, and an empty live set can acknowledge durable Primary-local storage in degraded mode. Timeout behavior comes from `AckTimeoutAction`. A failed or lost acknowledgement alone does not establish that storage is unchanged.
 
-The runtime does not elect a primary automatically. For `MIRROR` and `STRIPE`, `NodeStartupRole::AUTO` is rejected at startup.
+Data Raft elections and leadership transfer are distinct from a non-Raft Primary transition. Default data Raft failover uses `PRESERVE_ACKNOWLEDGED`. `NONE` requires an explicit campaign or transfer. Online voting changes require joint consensus and explicit opt-in, with learner catch-up before promotion when configured. Placement changes use the mode-specific admission and quorum rules.
 
-## Control Plane Boundary
+Non-Raft MIRROR defaults to `STATIC` fencing. Its local manifest lease supports role recovery. Changing Primary requires an explicit offline promotion using `QUORUM_FENCED` or `EXTERNAL_FENCED`, the previous Primary and epoch, and the candidate's exact durable sequence. The transition preserves the group ID and advances the epoch by one. MIRROR authority and recovery policies manage fencing independently of the data ACK policy. An authority leader does not become the data Primary.
 
-Cluster is intentionally below a full distributed database control plane. The engine runtime can replicate entries, apply them on replicas, validate membership config, and expose deterministic placement. It does not currently own the operational decisions around the cluster.
-
-| Responsibility | Current owner |
+| MIRROR option | Authority and recovery |
 |---|---|
-| Membership source of truth | External config or deployment tooling |
-| Primary election | External orchestration |
-| Split-brain prevention | External orchestration |
-| Client traffic routing | API server, proxy, or application layer |
-| Snapshot transfer | External backup/copy process |
-| Striped data migration | External migration process |
-| Health-based failover | External monitoring and orchestration |
+| `STATIC` | Fixed configured Primary. Startup can consult the matching Manifest lease. The lease records local role and expires after 30 seconds, with renewal every 10 seconds. |
+| `QUORUM_FENCED` | A separate Raft group commits a write grant before local application and its completion after local durability. Provide a dedicated endpoint for each of 3–512 authority voters and the shared nonzero group ID. Authority-only witnesses do not receive mirrored values. |
+| `EXTERNAL_FENCED` | The embedding provides an `IMirrorFencingProvider` to fence the old writer and validate authority on writes and authoritative reads. |
 
-This boundary matters because the runtime accepts explicit roles. If two processes are deliberately started as Primary for the same write stream, Cluster does not fence one of them.
+A pending quorum grant can outlive a process crash, timeout, or change of authority leader. A matching durable completion receipt allows automatic completion. For grants with no receipt, the default `mirrorRecovery.mode=BLOCK` keeps writes and promotion fenced. `MANUAL` and `AUTOMATIC` require a recovery provider. Manual recovery uses `recoverMirrorWrite()` or the promotion procedure, while automatic recovery retries in the background. Fencing controls who can write. Data retention on promotion still depends on the successor's replicated data and the data ACK policy.
 
-## Config Validation
+## Routing And Retry Boundaries
 
-`ClusterConfig` validates itself during construction and load.
+`routingMode=REDIRECT` (default) reports a structured `ClusterRoutingError` with the target when known. `LOCAL_ONLY` fails on the non-owner, and `FORWARD` can submit a supported point read or mutation once to the authoritative owner. The destination repeats authority checks and never forwards it again. Public port overrides are separate from the peer transport port. Read batches can resolve keys independently. A protocol write batch spanning owners is rejected before application.
 
-| Rule | Failure case |
+`LOCAL_STALE_OK` permits local stale point reads where applicable. `OWNER_ONLY` rejects remote work. `OWNER_LINEARIZABLE` coordinates on the authoritative owner. Data Raft confirms the read using ReadIndex and waits for the applied boundary. A forwarding timeout bounds the caller's wait and can leave an admitted mutation running. `NO_TARGET` and `FORWARD_UNAVAILABLE` describe lack of admission, while `OUTCOME_UNKNOWN` means the write may have applied. Connect to the owner for payloads above the 4 MiB forward limit.
+
+Retry-safe Native point requests are opt-in with `cluster.runtime.requests.enabled`. Data Raft persists receipts in its groups. Non-Raft requires a separate receipt authority plus the applicable persistent state configuration. Save the full ID from `newRequestId()`, use the original key and payload with `putWithRequest` or `removeWithRequest`, and resolve ambiguity with `queryRequest`. PARTITIONED needs the original routing key for the lookup. The immutable expiry and retained-result budget bound how long there is evidence for an outcome. An expired ambiguous request should be resolved at the application level.
+
+## 2PC Transactions
+
+Enable `cluster.runtime.transactions.mode = TWO_PHASE_COMMIT` on every participant of MIRROR or PARTITIONED **data Raft**, with `OWNER_LINEARIZABLE` reads, WAL, WAL/SST recovery, and a persistent `transactionDir`. Blob-enabled participants require `RAFT_LOG`. The default is disabled, and STRIPE and non-Raft configurations reject this mode.
+
+A transaction enlists participants as it accesses them and durably reserves its keys and ranges. Both isolation selections use serializable reservations in Cluster. A newly accessed key can observe a write committed after `begin()`. A nonempty hashed range can enlist all logical partitions, including several hosted by the same node. Reservations hold through completion. Overlapping reservations conflict, while disjoint keys can remain available. A durable coordinator decision and durable participant prepare/redo records support recovery. Publication releases the transaction only after every participant has applied the write set.
+
+If a commit response is lost, use the transaction ID from `TransactionOutcomeUnknown` with `engine.transactionOutcome(id)`. `COMMITTED` describes the durable decision, and `finished` describes participant completion. `UNKNOWN` can mean the outcome cannot be established, including after retention expiry. Loss of quorum can delay completion and hold reservations. API-server transaction handles are scoped to a standalone engine. They do not expose this Native 2PC API.
+
+## Range Queries And Read Cuts
+
+Ordinary PARTITIONED range scans merge owner streams in key order. `PER_PARTITION` is the default and each owner supplies its own cut. `GLOBAL_SNAPSHOT` opts public `scan` and `count` into a validated common cut and requires `COMMIT_ORDER` visibility and `GLOBAL_ATOMIC` sequence allocation on the sources. The coordinator captures fixed sources and validates authority and storage stamps before exposing a result. Point reads and history keep their existing policies.
+
+| Option | Effect |
 |---|---|
-| Node ids must be unique and non-zero. | `nodeId == 0` or duplicate ids. |
-| Hosts must be non-empty. | Empty `NodeInfo::host`. |
-| Capabilities must be known flags. | Bits outside `COORDINATOR_ELIGIBLE` and `DATA_BEARING`. |
-| Cluster modes need data nodes. | `MIRROR` / `STRIPE` with no `DATA_BEARING` node. |
-| Cluster modes need coordinator candidates. | `MIRROR` / `STRIPE` with no `COORDINATOR_ELIGIBLE` node. |
-| Quorum must be explicit. | `AckPolicyMode::QUORUM` with `quorum == 0`. |
+| `globalSnapshotConflictPolicy=RETRY` | Discard a changed attempt and retry within one forwarding deadline. Continuous writes can prevent completion. |
+| `globalSnapshotConflictPolicy=BLOCK_WRITES` | On MIRROR/PARTITIONED Raft with 2PC, reserve the query range until fixed sources are accepted. Intersecting writes can wait, while disjoint keys can proceed. |
+| `queryResultMode=PREPARED` | Prepare the result after accepting the snapshot. Spool and cursor budgets bound preparation. |
+| `queryResultMode=STREAMING` | Deliver from fixed sources using bounded pages and cursor lifetime and admission limits. |
 
-`ClusterConfig` is a compact, CRC-protected binary file with magic `AKC5` and version `1`. `ClusterConfig::save()` writes atomically through a temporary file and validates before writing. `ClusterConfig::load()` checks magic, version, file length, and CRC before returning a validated config.
+Global reads fail on validation, authority, deadline or quota errors rather than returning a weaker result. A common live cut does not turn independent storage sequence numbers into a historical cluster timestamp. The [Query reference](/akkaradb-native/api/high-level/query/#distributed-execution-boundaries) describes which typed terminals and covered PARTITIONED index paths can use these sources.
 
-Runtime-only settings are not serialized into `cluster.akcc`. Transport mode, secure peer pins, bind host overrides, and Primary endpoint overrides live in `EngineOptions`, so deployments can keep durable membership separate from per-process startup policy.
+## Replication Transport And Recovery
 
-## Routing
+SECURE peers authenticate raw public keys pinned to node IDs. PLAIN trusts the reachable process population. Non-Raft hello validates the deployment's cluster ID, configuration fingerprint and configured liveness policy before accepting data. Upgrade peers and backend binaries together where the compatibility fingerprint or encoding changes.
 
-`ClusterRouter` is a pure in-memory view over `ClusterConfig`. It does not perform network I/O and does not know whether a node is currently healthy.
-
-| Method | Behavior |
-|---|---|
-| `writeTargets(key)` | Returns the nodes that should receive a write for the key. |
-| `readCandidates(key)` | Returns nodes that can satisfy a read for the key. The current implementation mirrors write placement. |
-
-In `MIRROR`, routing returns all data-bearing nodes. In `STRIPE`, routing returns the deterministic rendezvous-hash owner. If a clustered mode has no data-bearing node, routing throws.
-
-The engine-level replication path currently ships primary writes to connected replicas. External request routers still need to decide which process should receive client traffic.
-
-### Placement Versus Replication
-
-| Layer | What it decides |
-|---|---|
-| `ClusterRouter` | Which node ids own a key according to `ClusterConfig`. |
-| Primary runtime | Which connected replicas receive the local write stream. |
-| Replica runtime | How incoming frames are applied to the local engine. |
-| Client router | Which process receives application requests. This is external. |
-
-In other words, placement describes where data should live, while replication is the current mechanism used to copy writes from the Primary runtime to Replica runtimes.
-
-## Replication Flow
-
-The primary ships two kinds of data:
-
-| Message | Meaning |
-|---|---|
-| `ENTRY` | A key/value mutation, either `PUT` or `REMOVE`. |
-| `BLOB_PUT` | External blob content associated with a blob reference. |
-
-`AkkEngine::put()` and `putHinted()` reserve a sequence, write locally, and then call `shipEntry()`. Large values that are externalized through the blob manager are sent with `shipBlob()` as well. `remove()` is represented as an `ENTRY` with `ReplOpType::REMOVE`.
-
-On the replica, `ENTRY` frames call the engine apply callback. The replica appends to WAL/version-log when those components are enabled, applies to the memtable, and advances the local sequence. `BLOB_PUT` writes the blob content when the blob manager is enabled.
-
-### Ordering
-
-Entry frames carry the Primary sequence number. The Replica applies entries through the engine callback in the order they are read from the replication stream. The local sequence advances as entries are applied.
-
-Blob payloads are shipped separately from entry frames. A blob-backed value can therefore require both the entry and its `BLOB_PUT` payload to be present before the value is fully useful on the Replica.
-
-## Catch-Up Window
-
-During handshake, the replica sends:
+The native replication protocol uses `AKR1` frames within the configured transport. Multibyte integers are little-endian. The 14-byte header precedes the payload, and CRC32C covers the payload only.
 
 ```text
-[nodeId:u64][lastSeq:u64][role:u8][reserved:u8]
+[magic:u32 = "AKR1"][type:u8][flags:u8][payloadLen:u32][payloadCrc32c:u32][payload]
 ```
 
-The primary responds with:
-
-```text
-[nodeId:u64][currentSeq:u64][role:u8][reserved:u8]
-```
-
-The primary keeps the most recent `4096` entry frames in memory. When a replica connects, it receives buffered entries whose sequence is greater than its `lastSeq`.
-
-This is a short catch-up window, not durable log shipping. Blob frames are not retained in this buffer. If a replica falls behind beyond the in-memory window, use an external snapshot/copy procedure before reconnecting it.
-
-### Snapshot Boundary
-
-An external snapshot must preserve the files that make the Replica's local view coherent.
-
-| Area | Why it matters |
-|---|---|
-| `node.id` | Keeps the Replica mapped to its configured node id. |
-| WAL, SST, and manifest files | Preserve base key/value state. |
-| Blob directory | Preserves externalized large values. |
-| VersionLog files | Preserve version history when VersionLog is enabled. |
-| `cluster.akcc` | Preserves durable membership and policy. |
-| `cluster.identity` | Preserves secure transport identity. |
-
-After restoring a snapshot, start the Replica with the same node id and let the handshake request entries newer than its local sequence.
-
-## ACK Behavior
-
-The replica only sends ACK frames for the configured stage. The primary waits up to about 5 seconds, checking every 50 ms. If the condition is not met before the deadline, the current implementation returns from the wait rather than throwing.
-
-Blob frames are sent to replicas but are not waited on by the entry acknowledgement policy.
-
-### ACK Semantics
-
-| Stage | What the Primary can infer |
-|---|---|
-| `RECEIVED` | The Replica decoded the entry frame. |
-| `APPLIED` | The Replica applied the entry to its local engine path. |
-| `DURABLE` | The Replica forced local durability after applying the entry. |
-
-`ALL_TARGETS` and `QUORUM` count live connected replicas that ACK the target sequence at the configured stage. They do not include future replicas, disconnected replicas, or blob payload completion.
-
-## Wire Format
-
-Replication uses TCP frames. All integer fields are little-endian. The outer frame is:
-
-```text
-[magic:u32 = "AKR5"][type:u8][flags:u8][payloadLen:u32][payloadCrc32c:u32][payload]
-```
-
-The CRC covers the payload only. Supported message types are:
-
-| Type | Value | Direction |
+| Frame | Type | Use |
 |---|---:|---|
-| `CLIENT_HELLO` | `0x01` | Replica to primary |
-| `SERVER_HELLO` | `0x02` | Primary to replica |
-| `ENTRY` | `0x10` | Primary to replica |
-| `BLOB_PUT` | `0x11` | Primary to replica |
-| `ACK` | `0x12` | Replica to primary |
-| `READ_REQUEST` | `0x20` | Reserved |
-| `READ_RESPONSE` | `0x21` | Reserved |
+| `CLIENT_HELLO`, `SERVER_HELLO` | `0x01`, `0x02` | Non-Raft peer identity, applied or current sequence, and compatibility contract. |
+| `ENTRY`, `ACK`, `RESYNC_REQUIRED` | `0x10`, `0x12`, `0x13` | Ordinary replication record, explicit acknowledgement, and missing contiguous history. |
+| `SNAPSHOT_BEGIN`, `SNAPSHOT_ENTRY`, `SNAPSHOT_END` | `0x14`–`0x16` | Non-Raft snapshot delivery. |
+| `TRANSFER_BEGIN` through `TRANSFER_READY` | `0x17`–`0x1A` | Bounded large-payload transfer and receiver-confirmed resume offset. |
+| `HEARTBEAT_PING`, `HEARTBEAT_PONG` | `0x1B`, `0x1C` | Connection liveness. |
+| Point read, STRIPE control and forwarding pairs | `0x20`–`0x25` | Read and control RPCs on the native peer transport. |
+| Data or control Raft RPCs | `0x30`–`0x3B` | Vote, append, snapshot, transfer, peer hello, and pre-vote exchanges. |
 
-An `ENTRY` payload is:
+The 90-byte non-Raft hello includes node ID, sequence, role/fencing, group ID and epoch, 16-byte cluster ID, 32-byte config fingerprint and two liveness intervals. Both ends require compatible values before admitting replication. Non-Raft physical payloads are bounded to 64 KiB and large logical messages use chunk transfer. The logical frame ceiling is 128 MiB. Raft frames use a separate 4 MiB ceiling and receive budget.
 
-```text
-[seq:u64][sourceNodeId:u64][op:u8][recordFlags:u8][keyLen:u32][valueLen:u32][key][value]
-```
+SECURE uses persistent X25519 identities. Peers check the key pin and the configured node's eligibility separately. Prepare persistent seeds and exchange the public key only. `ClusterConfig::validateRuntime()` checks required pins before accepting the initial topology. The native configuration and peer frame contract are distinct from the HTTP, TCP and gRPC client protocols.
 
-A `BLOB_PUT` payload is:
+A non-Raft connection passes through bootstrapping before it enters the live ACK set. It can stream retained contiguous history and fall back to a snapshot when available. Bounded frame queues, chunk-transfer memory and spool quotas constrain catch-up independently of total history length. Liveness heartbeats use validated inbound traffic to detect lost peers and do not grant authority. Raft compacts an applied prefix with a state-machine snapshot and replays the committed suffix during recovery. Log, snapshot and VersionLog retention have separate purposes.
 
-```text
-[seq:u64][blobId:u64][contentLen:u64][content]
-```
+A non-Raft peer ahead of the recovered owner's sequence can indicate divergent history. Native fails closed, preserves a recovery-required marker, and rejects further public mutations. The durable outbound sequence frontier also rejects an owner whose recovered storage has lost an already shipped write. Preserve the files and repair storage offline before clearing the recovery-required state.
 
-An `ACK` payload is:
+## Operating Scope
 
-```text
-[seq:u64][stage:u8][reserved:u8]
-```
-
-The reserved read messages are encoded by the framing layer, but the current replication client/server path does not expose a read protocol as a usable cluster feature.
-
-## Secure Handshake
-
-Secure mode wraps the replication frames with the native secure channel. The important identity inputs are:
-
-| Input | Role |
-|---|---|
-| Local identity seed | Durable secret material used to derive the local static public key. |
-| Ephemeral key | Per-session key material for the secure channel. |
-| Expected Primary id | Lets a Replica verify that it is connecting to the intended Primary node id. |
-| Pinned peers | Optional map from cluster node id to expected public key. |
-
-Identity seed rotation changes the node's public identity. If peers pin that public key, rotate pins and seeds as one operational change.
-
-## Secure Channel
-
-`TransportMode::SECURE` opens the native secure channel before replication frames are exchanged. The identity seed is loaded or created and used to derive the local static public key.
-
-Optional `pinnedPeers` can pin an expected public key for a cluster node id. Replica-side `secure.expectedPrimaryNodeId` can also be used as the primary id when `primaryNodeId` is not set.
-
-`TransportMode::PLAIN` is allowed only for advertised loopback, link-local, unique-local IPv6, or private IPv4 hosts.
-
-## Failure Behavior
-
-| Case | Current behavior |
-|---|---|
-| Replica starts before Primary | It retries connection and handshake in the background. |
-| Primary restarts | Replicas reconnect and request entries newer than their local sequence. |
-| Replica is behind within the buffer | Primary replays buffered entry frames after handshake. |
-| Replica is behind beyond the buffer | External snapshot/copy is required before reconnecting safely. |
-| ACK deadline expires | The wait returns after about 5 seconds; current code does not throw from the wait. |
-| Secure identity changes | Peers with pinned keys reject the unexpected identity. |
-| Two Primaries are started | Runtime does not elect or fence; this is a deployment error. |
-
-## Cluster Manifest
-
-`cluster.akmf` records durable breadcrumbs for node join, node leave, and primary lease. The current manager writes these events, but does not replay them to rebuild membership or elect a primary.
-
-The primary lease breadcrumb records observed Primary ownership information, but it is not a consensus lease. Treat it as diagnostic state, not as a distributed lock.
-
-## Test Coverage
-
-The smoke tests exercise the current Cluster surface at integration level.
-
-| Area | Covered behavior |
-|---|---|
-| Config save/load | Binary persistence, CRC checks, and validation failures. |
-| Role selection | Primary and Replica startup validation. |
-| Replication | Entry and blob shipping between Primary and Replica. |
-| ACK modes | `NONE`, `ALL_TARGETS`, `QUORUM`, and ACK stages. |
-| Secure transport | Secure replication path and identity handling. |
-
-The tests do not prove automated failover, data rebalancing, or external snapshot orchestration, because those are outside the current runtime boundary.
-
-## Operational Boundaries
-
-Keep these constraints explicit:
-
-- There is no automatic primary election.
-- There is no split-brain-safe automatic failover.
-- There is no automatic data migration for `STRIPE`.
-- Replicas are replication consumers, not independent write-ingress nodes.
-- The in-memory catch-up buffer is limited to 4096 entry frames.
-- Blob replication is not part of the ACK wait.
-- Read routing and client traffic routing are external responsibilities.
-- Membership changes need an external migration and rollout plan.
-
-For now, treat the cluster layer as an engine-level replication primitive. A production deployment should add a control plane for membership, failover, traffic routing, snapshot transfer, health checks, and migration.
+Monitor `stats().cluster` for local health, leaders, transfer pressure, and transaction recovery. `nodeResources` applies aggregate admission limits across the Native root and its child runtimes. Capacity depends on the groups actually hosted by each node, not merely the cluster-wide partition count. Loopback smoke tests cover protocol contracts, snapshot integrity and authority transitions. Evaluate latency, disconnections and catch-up under the intended LAN/WAN topology separately.

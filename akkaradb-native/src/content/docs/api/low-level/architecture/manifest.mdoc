@@ -25,35 +25,25 @@ All public Manifest methods are thread-safe. Engine code can append lifecycle re
 
 ## File Shape
 
-Manifest files use the `AMV5` format. A base manifest can be accompanied by rotated manifest files; compaction rewrites the replayed state into a fresh base file and removes old rotated history.
+Manifest v1 uses `AMV1`. Each file begins with a 32-byte header followed by records with a 16-byte prefix and a payload.
 
 ```text
 [ManifestFileHeader:32]
-{ [ManifestRecordHeader:8][payload] }*
+{ [type:u8][flags:u8][reserved:u16le][payloadLen:u32le]
+  [payloadCrc32c:u32le][headerCrc32c:u32le][payload] }*
 ```
 
-The file header contains the magic, version, record count, and header CRC. Each record header contains the record type, flags, payload length, and CRC32C of the payload.
-
-The record type determines how the payload is decoded. SST records, checkpoint records, compaction records, Blob records, and Cluster records share the same framing but have different payload layouts.
+Replay validates the record header and bounds the payload by the remaining file length before reading it. Strings, collection counts, and SST levels use checked `u32` fields.
 
 ## Durability Modes
 
-Manifest has two write modes:
-
-| Mode | Behavior |
-|---|---|
-| Synchronous mode | With `fastMode == false`, each append is followed by a file sync. This gives the strongest Manifest durability boundary. |
-| Fast mode | With `fastMode == true`, a background flusher batches writes and syncs periodically. This lowers write latency but relaxes the durability boundary for the most recent Manifest records. |
-
-Closing Manifest drains pending fast-mode writes before the file is closed.
+`manifest.fastMode = false` syncs each append. With `true`, normal appends can be grouped by the background flusher. SST seals, compaction commits, and checkpoints wait for durable synchronization in both modes, including earlier queued records. Rotation syncs a file before closing it.
 
 ## SST Lifecycle
 
-`sstSeal()` records that an SST file has become part of the live set. During replay, the sealed file is treated as live and is removed from the deleted set.
+A single-file flush publishes through `sstSeal()`. A split flush publishes every output in one `compactionCommit()` with an empty input set. Compaction uses the same record to publish output files and obsolete their inputs in one replay step.
 
-`sstDelete()` records removal of a file from the live set. It is kept for older paths, but compaction should prefer `compactionCommit()` so input removal and output publication happen as one record.
-
-`compactionCommit()` is the important recovery boundary for compaction. It records the output SST files and input SST files in a single CRC-protected record. During replay, outputs become live and inputs become deleted as one logical step. If a crash happens before that commit is durable, recovery keeps the pre-compaction SST state and leaves uncommitted output files outside the live set.
+Flush can stage Blob-reference metadata before its seal or commit. That publication record provides the durability barrier for both. `liveSstBlobRefs()` captures live SSTs and their reference metadata together.
 
 ## Checkpoints
 
@@ -69,18 +59,10 @@ Cluster records are durable breadcrumbs, not a consensus protocol. `nodeJoin()`,
 
 ## Replay And Compaction
 
-Replay reads Manifest records in order, validates framing and CRC metadata, decodes each payload, and applies valid records to an in-memory state model. The reconstructed state is then used by storage recovery to determine live SST files, deleted SST files, the latest checkpoint, Blob state, and recorded Cluster events.
+Recovery replays the complete rotation chain newer than the compacted base's `fileSeq`. A missing intermediate rotation, a missing base with remaining history, or a checksum failure in a complete record rejects recovery. A physically partial final record is truncated.
 
-`compact()` rewrites the replayed state into a fresh Manifest file. The rewritten file preserves the current live state and drops historical records that are no longer needed for recovery.
+`compact()` syncs a replacement file and atomically replaces the base. Replay ignores covered rotations by `fileSeq` if an interruption leaves them on disk. The compacted catalog retains Blob-reference metadata staged for unpublished SST outputs. Recovery discards references to outputs that never entered the live set.
 
 ## Boundaries
 
-Keep these constraints explicit:
-
-- Manifest is recovery metadata, not a key/value data store.
-- Manifest does not replace WAL durability for recent writes.
-- Manifest does not provide VersionLog history, `getAt()`, `history()`, or rollback.
-- Manifest makes SST lifecycle changes durable when enabled.
-- Compaction output becomes live only after the Manifest compaction commit is durable.
-- Fast mode intentionally trades the strongest per-record durability boundary for lower write latency.
-- Cluster records in Manifest are lifecycle breadcrumbs, not distributed consensus state.
+Manifest records the live SST inventory and the recovery checkpoint. [WAL](/akkaradb-native/api/low-level/architecture/wal/) recovers recent mutations, and [VersionLog](/akkaradb-native/api/low-level/architecture/version-log/) serves historical reads. Cluster join, leave, and primary lease records describe lifecycle events. Consensus state is managed by the cluster runtime.

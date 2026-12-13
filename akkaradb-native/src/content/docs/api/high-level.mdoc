@@ -15,7 +15,7 @@ Use it when you are embedding AkkaraDB Native in a C++ application and want tabl
 | Understand how typed tables, indexes, refs, joins, and schema hooks map onto `AkkEngine` | [High-Level API Architecture](/akkaradb-native/api/high-level/architecture/) |
 | Configure the owner object and startup mode | [AkkaraDB](/akkaradb-native/api/high-level/akkaradb/) |
 | Use typed CRUD, scans, indexes, hooks, and row ids | [PackedTable](/akkaradb-native/api/high-level/packed-table/) |
-| Write typed C++ query expressions and understand index planning | [Query](/akkaradb-native/api/high-level/query/) |
+| Write native C++ predicates and understand AOT rewriting, planner diagnostics, and distributed execution | [Query](/akkaradb-native/api/high-level/query/) |
 | Model row-id references and typed joins | [Ref And Join](/akkaradb-native/api/high-level/refs-joins/) |
 | Register schema hooks and foreign-key actions | [Schema And Foreign Keys](/akkaradb-native/api/high-level/schema/) |
 | Understand value encoding and migration boundaries | [BinPack And Compatibility](/akkaradb-native/api/high-level/binpack/) |
@@ -26,8 +26,8 @@ Use it when you are embedding AkkaraDB Native in a C++ application and want tabl
 |---|---|
 | `akkaradb::AkkaraDB` | Owns an `engine::AkkEngine` instance and opens typed tables. |
 | `akkaradb::PackedTable<&T::id>` | Stores C++ structs by primary key and exposes typed CRUD, scan, query, index, reference, and join helpers. |
-| `AKKARADB_ENTITY(Type, PrimaryKey, ...)` | Registers primary-key metadata and queryable fields for a struct. |
-| `AKKARADB_QUERYABLE(Type, ...)` | Registers fields for the C++ query proxy without declaring reference traits. |
+| `AKKARADB_REF_ENTITY(Type, PrimaryKey)` | Declares primary-key traits for references and schema foreign keys. |
+| `PackedTable::QueryView` | Holds a native C++ query and supports index planning, projection, aggregation, sorting, and diagnostics. |
 | `akkaradb::Ref<T>` | Stores a stable row-id based reference to another entity. |
 | `akkaradb::AkkaraDB::Schema` | Registers tables and foreign-key style hook behavior. |
 

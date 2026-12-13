@@ -1,21 +1,16 @@
 ---
 title: Cluster
-description: Entry point for AkkEngine cluster configuration and replication runtime docs.
+description: Native replication, placement, and consistency options for AkkEngine.
 ---
 
-Cluster support lets `AkkEngine` run with a replication runtime. It is a low-level engine feature, not a complete distributed database control plane: the application or operator still decides membership, startup role, primary target, secure identity, traffic routing, and failover procedure.
-
-Use it when you want engine-level replication between native nodes and are comfortable managing topology outside the storage engine. If you need automatic leader election, split-brain-safe failover, online resharding, or a managed cluster API, those pieces need to be built above this layer.
-
-## Read By Goal
+Enable Cluster when several Native `AkkEngine` processes should share work or replicate data. A cluster uses a shared `ClusterConfig`, a stable identity per node, and the optional Cluster runtime library. Treat replication and the client-facing API server as separate listeners with separate configuration.
 
 | Goal | Page |
 |---|---|
-| Configure nodes and start primary/replica processes | [Cluster Usage](/akkaradb-native/api/low-level/cluster/usage/) |
-| Understand runtime parts, routing, replication frames, and limitations | [Cluster Architecture](/akkaradb-native/api/low-level/architecture/cluster/) |
+| Choose a placement mode, provision identities, and start nodes | [Cluster Usage](/akkaradb-native/api/low-level/cluster/usage/) |
+| Understand acknowledgements, recovery, routing, snapshots, and transactions | [Cluster Architecture](/akkaradb-native/api/low-level/architecture/cluster/) |
+| Connect clients over HTTP, TCP, or gRPC | [API Server](/akkaradb-native/api/low-level/api-server/) |
 
-## Scope
+`MIRROR` replicates the data set, `PARTITIONED` assigns keys to holders, and `STRIPE` places shards across several nodes. Placement, write consistency, and failover are separate choices. For example, non-Raft `MIRROR` has one configured Primary and requires an authorized offline transition to change it. Data Raft elects leaders when the configured failover policy permits it. STRIPE uses its own metadata quorum and fenced placement transitions.
 
-The current Cluster layer is best treated as an engine-level replication primitive. It gives you explicit placement, roles, acknowledgement policy, and replication transport, but it does not provide an external control plane.
-
-Production deployments should add their own membership management, failover, traffic routing, snapshot transfer, health checks, and migration workflow.
+Provision membership, failure-domain labels, identity pins, and client endpoints as part of deployment. Loopback integration tests exercise protocol and recovery behavior. Size quorum placement and per-node resources for the physical topology and latency you intend to run.

@@ -1,73 +1,73 @@
 ---
-title: Schema と Foreign Key
-description: テーブル登録、Ref binding、hook ベースの foreign-key action。
+title: Schema と外部キー
+description: 型付きテーブルの登録、参照の結び付け、外部キーフックが実行するアクション。
 ---
 
-`AkkaraDB::Schema` は型付きテーブルをまとめ、参照に関する動作を設定します。専用の制約エンジンではなく、高レベル API の調整用 helper です。
+`AkkaraDB::Schema` は登録済みのテーブルハンドルを所有し、参照を結び付けます。テーブルの検索キーは C++ のエンティティ型です。別々に結び付けるテーブルには異なる型を使います。
 
 ## テーブル登録
 
 ```cpp
+struct Author {
+    uint64_t id;
+    std::string name;
+};
+AKKARADB_REF_ENTITY(Author, id);
+
+struct Post {
+    uint64_t id;
+    akkaradb::Ref<Author> author;
+    std::string title;
+};
+AKKARADB_REF_ENTITY(Post, id);
+
 auto schema = db->schema()
     .table<&Author::id>("authors")
     .table<&Post::id>("posts")
+    .foreignKey<&Post::author>({akkaradb::OnDelete::Cascade})
     .open();
 
 auto& authors = schema.table<Author>();
 auto& posts = schema.table<Post>();
 ```
 
-schema は C++ の entity type ごとに table holder を保持します。また、登録済みテーブル間で `Ref<T>` field を解決するための binding も提供します。
+`table<Entity>()` やスキーマの外部キーに使う型は、名前空間スコープで `AKKARADB_REF_ENTITY(Type, PrimaryKey)` を宣言します。外部キーを宣言する前に両テーブルを登録します。取り出したテーブル参照の利用中は、スキーマとデータベースを保持してください。
 
 ## Ref の外部キー
 
-```cpp
-auto schema = db->schema()
-    .table<&Author::id>("authors")
-    .table<&Post::id>("posts")
-    .foreignKey<&Post::author>({akkaradb::OnDelete::Cascade}, {akkaradb::OnUpdate::Cascade})
-    .open();
-```
-
-`foreignKey<&Post::author>()` の field は `akkaradb::Ref<T>` である必要があります。参照先テーブルも同じ schema に登録されている必要があります。
+引数がメンバー 1 個の `foreignKey<&Post::author>()` は参照先の主キーを使います。フックは参照先の安定した行 ID を使って存在を確認します。保存済みの `Ref<T>` は参照先の主キーを変更しても解決できるため、更新時の Cascade や Restrict はこの移動に対して書き換えや拒否を行いません。裸の `Ref<T>` フィールドには `SetNull` を設定できません。
 
 ## 通常フィールドの外部キー
 
+スカラーまたは optional のスカラーでは両側のメンバーを指定します。
+
 ```cpp
-schema.foreignKey<&PlainPost::authorId, &Author::id>(
-    {akkaradb::OnDelete::Restrict},
-    {akkaradb::OnUpdate::Cascade}
-);
+struct PlainPost {
+    uint64_t id;
+    std::optional<uint64_t> authorId;
+};
+AKKARADB_REF_ENTITY(PlainPost, id);
+
+auto plain = db->schema()
+    .table<&Author::id>("authors")
+    .table<&PlainPost::id>("plain_posts")
+    .foreignKey<&PlainPost::authorId, &Author::id>(
+        {akkaradb::OnDelete::SetNull}, {akkaradb::OnUpdate::Cascade})
+    .open();
 ```
 
-source field と target field は比較可能である必要があります。target field に `Ref<T>` は使えません。target field が参照先テーブルの primary key ではない場合、存在確認のために target table 側へ index が登録されます。
+参照元の値が空でなければ、参照先フィールドと比較できる必要があります。主キー以外を参照する場合、スキーマは存在確認に使うインデックスを参照先に登録します。インデックスで検証する対象行は、登録後に書き込んでください。
 
 ## 動作
 
-| Action | delete 時 | primary-key update 時 |
+| アクション | 削除時 | 通常フィールドで参照している値の更新時 |
 |---|---|---|
-| `Restrict` | 参照されている target の削除を拒否します。 | 参照されている target key の移動を拒否します。 |
-| `Cascade` | target を参照している source rows を削除します。 | source fields を新しい target key へ書き換えます。 |
-| `SetNull` | nullable source fields を `std::nullopt` にします。 | nullable source fields を `std::nullopt` にします。 |
+| `Restrict` | 参照元行がある場合に削除を拒否します。 | 参照元行が使っている値の変更を拒否します。 |
+| `Cascade` | 対象を参照する行を削除します。 | 参照元フィールドを更新します。参照元の主キーを移す場合は、移動先のキーが空いている必要があります。 |
+| `SetNull` | null を許す参照元フィールドを空にします。 | null を許す参照元フィールドを空にします。 |
 
-delete action と update action はそれぞれ 1 つだけ選べます。`SetNull` には `std::optional<T>` が必要です。
+各操作に指定できるアクションは 1 つまでです。`SetNull` は `std::optional<T>` が必要です。整数型が両側で異なる Cascade は、暗黙に値を切り詰めず、更新後の値が参照元の型に収まるかを確認します。
 
-## 詳細
+## コストと失敗時の境界
 
-### コストと境界
-
-source `put()` 時の foreign-key validation は target の存在を確認します。non-primary target field では target-side index を使えます。
-
-delete / update action は、参照している行を見つけるために source table を scan します。これは単純で予測しやすい挙動ですが、native indexed constraint engine の代替ではありません。
-
-大きなテーブルで foreign-key action が hot path に入る場合は、明示的な source-side index や application-level lookup table を用意してください。
-
-### 失敗しやすいケース
-
-| 症状 | 主な原因 |
-|---|---|
-| target table が登録されていない | 参照先 entity が schema に追加されていません。 |
-| `SetNull` が失敗する | source field が `std::optional<T>` ではありません。 |
-| delete が restrict される | source rows がまだ target を参照しています。 |
-| update が restrict される | source rows がまだ古い target key を参照しています。 |
-| source put 時に target が見つからない | source row が存在しない target を指しています。 |
+削除と更新のアクションは、対象行を特定するため参照元テーブルをスキャンします。インデックスを使う存在確認と、参照元に対するアクションのスキャンは処理が異なります。フックによる複数回の書き込みには一般的な複数行の原子性保証がありません。参照関係を維持する書き込みにはスキーマや型付きフックを設定したハンドルを使います。エンジン API への直接書き込みはフックを通りません。

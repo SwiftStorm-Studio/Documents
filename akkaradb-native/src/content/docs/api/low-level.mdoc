@@ -11,7 +11,7 @@ The low-level API section covers the native engine layer directly. It is the rig
 |---|---|
 | `AkkEngine` | Core byte key/value operations, scans, options, stats, storage behavior, and direct engine lifecycle. |
 | API Server | HTTP, TCP, and gRPC access to an `AkkEngine` instance from another process. |
-| Cluster | Primary/replica runtime, replication, routing, and node configuration. |
+| Cluster | Primary/replica replication, Raft, partitioned routing, STRIPE placement, and node configuration. |
 | VersionLog | Historical values, point-in-time reads, rollback, file layout, and operational limits. |
 
 ## Read By Goal
@@ -20,10 +20,11 @@ The low-level API section covers the native engine layer directly. It is the rig
 |---|---|
 | Use `AkkEngine` directly | [AkkEngine Usage](/akkaradb-native/api/low-level/akkengine/usage/) |
 | Understand the engine storage path | [AkkEngine Architecture](/akkaradb-native/api/low-level/architecture/akkengine/) |
+| Understand which writes survive a restart | [WAL and durability](/akkaradb-native/api/low-level/architecture/wal/) |
 | Configure engine options | [AkkEngine Options](/akkaradb-native/api/low-level/options/) |
 | Inspect runtime counters | [AkkEngine Stats](/akkaradb-native/api/low-level/stats/) |
 | Expose the engine over a network API | [API Server](/akkaradb-native/api/low-level/api-server/) |
-| Run primary/replica replication | [Cluster](/akkaradb-native/api/low-level/cluster/) |
+| Choose and configure a replication mode | [Cluster](/akkaradb-native/api/low-level/cluster/) |
 | Use history and rollback | [VersionLog](/akkaradb-native/api/low-level/version-log/) |
 
-Use the high-level API instead when your application mainly wants typed C++ structs and table-like operations.
+For typed C++ structs and table operations, see the [high-level API](/akkaradb-native/api/high-level/).

@@ -21,7 +21,7 @@ The server code lives under `akkara/akkserver/` and is licensed separately under
 | Transport | Best fit |
 |---|---|
 | HTTP | Manual testing, local tools, scripting, and simple service integration. |
-| TCP | High-throughput clients that can implement AK5 binary framing directly. |
+| TCP | Clients that implement AK1 binary framing (protocol version 1). |
 | gRPC | Typed service clients when the build includes the gRPC backend. |
 
-All transports expose byte-oriented key/value operations. The HTTP API is not a JSON REST API: reads return raw bytes, counters are little-endian binary values, and many mutation endpoints return `204 No Content`.
+All transports expose byte-oriented key/value operations. HTTP reads return raw bytes, counts are little-endian, and many mutations return `204 No Content`. Standalone engines expose session transactions through all three transports. Cluster engines apply the connected engine's ordinary routing and consistency rules. Native Cluster 2PC and the typed C++ query builder are available through the embedded API.

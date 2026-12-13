@@ -10,7 +10,7 @@ High-level tables encode entities with BinPack. `PackedTable` stores one encoded
 | Shape | Notes |
 |---|---|
 | `bool` | Encoded as one byte. |
-| signed/unsigned integers | Fixed-width adapters. Primary keys and indexes use sortable encodings where needed. |
+| signed/unsigned integers | Built-in fixed-width scalar values are little-endian. Primary keys and indexes use separate sortable encodings where needed. |
 | `float`, `double` | Fixed-width adapters; index values use sortable floating-point bytes. |
 | `enum` | Encoded through the underlying integer type. |
 | `std::string` | Length-prefixed bytes. |
@@ -20,7 +20,7 @@ High-level tables encode entities with BinPack. `PackedTable` stores one encoded
 | `std::map<K, V>`, `std::unordered_map<K, V>` | Key and value types must be supported. |
 | `std::optional<T>` | Presence byte plus encoded value when present. |
 | `std::pair<A, B>`, `std::tuple<Ts...>` | Encoded element-by-element. |
-| aggregate structs | Trivially copyable aggregates use a memcpy fast path; other aggregates use Boost.PFR field order. |
+| aggregate structs | The default adapter uses an offset table and encodes the fields in Boost.PFR declaration order. |
 | `akkaradb::Ref<T>` | Encodes the referenced row id. |
 | `akkaradb::Immutable<T>` | Encodes the wrapped value and decodes as sealed. |
 
@@ -40,13 +40,13 @@ Treat these as storage migrations:
 - primary-key type change
 - field reorder in an aggregate
 - field type change
-- removing a field from an existing aggregate
+- adding or removing a field in an existing aggregate
 - changing a `Ref<T>` target's primary-key model
 - changing optional/null semantics used by foreign-key actions
 
 ### Aggregate Layout
 
-For non-trivial aggregate structs, Boost.PFR walks fields in declaration order.
+The default aggregate adapter prefixes the field payloads with an `AKO1` marker, payload size, and one checked offset per field. Boost.PFR supplies declaration order. This format also lets eligible native queries read selected fields without constructing the full entity. A custom adapter controls its own encoding; only declared, compatible layout capabilities can enable partial reads.
 
 ```cpp
 struct UserV1 {
@@ -56,7 +56,7 @@ struct UserV1 {
 };
 ```
 
-Adding a field in the middle changes the byte layout for everything after it. For persisted data, prefer explicit versioning or a controlled rewrite.
+Adding, removing, or reordering fields, including adding a field at the end, changes the expected layout. For persisted data, prefer explicit versioning or a controlled rewrite.
 
 ### Index Encoding
 

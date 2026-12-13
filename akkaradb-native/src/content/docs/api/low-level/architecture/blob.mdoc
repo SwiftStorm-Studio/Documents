@@ -1,0 +1,22 @@
+---
+title: Blob Architecture
+description: Externalized values, Blob data integrity, read leases, and orphan collection.
+---
+
+Blob storage puts large value payloads in separate files. With the component enabled, values at or above `blob.thresholdBytes` are externalized. The default threshold is 16 KiB. The engine stores a compact reference in the record and materializes the value in the public read API.
+
+## Data and integrity
+
+A Blob file has a 48-byte `AKB1` v1 header. The header records the Blob ID, codec, original and stored sizes, the original content CRC32C, and a header CRC32C. The read path validates size, codec, and CRC before returning bytes. `blob.codec` defaults to `NONE`; `ZSTD` is optional.
+
+Ordinary standalone writes use a sequence-derived Blob ID. A standalone transaction reserves separate slots for its Blob IDs while its mutations share a commit sequence. Recovery advances allocation past retained Blob IDs and preserves Blob files needed by pending transaction redo. Preserve the Blob directory together with records and journals that reference it.
+
+## Read leases and garbage collection
+
+Point reads pin the chosen Blob through materialization. Local scans acquire a read lease before retaining storage sources. The lease also protects a generator that has been created but has yet to start or is suspended.
+
+Standalone orphan collection retains MemTable generations and obtains a coherent view of live SSTs and their Blob references. Incomplete reference metadata triggers an SST scan. The collector uses nonblocking admission and writer locks to coordinate with writes and flush publication. A busy engine can skip a collection attempt.
+
+`runBlobGc()` is a no-op when Blob storage is disabled. With VersionLog enabled, the operation throws because retained history can still require old Blob IDs. `blob.gcOnFlush` and `blob.gcOnClose` default to `false`.
+
+Cluster payload rules depend on the placement and acknowledgement configuration. See [Cluster Architecture](/akkaradb-native/api/low-level/architecture/cluster/) and [AkkEngine Usage](/akkaradb-native/api/low-level/akkengine/usage/).

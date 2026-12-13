@@ -1,37 +1,17 @@
 ---
 title: はじめに
-description: AkkaraDB Native をビルドし、耐久性を持つ型付き C++ テーブルを数分で作成します。
+description: AkkaraDB Native をビルドし、インデックス付きの型付き C++ テーブルを作成します。
 ---
 
-最初は高レベルの `AkkaraDB` / `PackedTable` API を選んでください。通常の C++ 構造体を BinPack で保存し、主キー、走査、インデックスを独自のバイトレイアウトなしで扱えます。
+アプリケーションのデータを C++ 構造体として扱う場合は、`AkkaraDB` と `PackedTable` を使います。テーブルが BinPack で行をエンコードし、主キー、走査、二次インデックスを管理します。
 
-独自のキーレイアウトやバイトエンコードをアプリケーション側で管理する場合だけ、低レベルの `AkkEngine` API を選びます。
+## ライブラリをビルドする
 
-## 1. Native ライブラリをビルドする
+Native のソースチェックアウトから、環境に合わせて C++ 用のビルドを構成します。ツールチェーン、ビルドコマンド、SDK の使い方は[ビルドとインストール](/akkaradb-native/ja/build-and-install/)を参照してください。インストール済み SDK を使う場合は、アプリケーションの CMake ターゲットに `AkkaraDB::akkaradb` をリンクします。
 
-AkkaraDB Native は LLVM Clang を必要とします。Windows では Visual Studio の開発者環境内の `clang-cl`、Linux/macOS では `clang++` を使います。
+## 型付きの行を書き込み、読み取る
 
-```bash
-cmake --preset release
-cmake --build --preset release
-```
-
-Windows では最初に Visual Studio environment を初期化します。
-
-```powershell
-cmd /c "call \"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat\" >nul && cmake --preset windows-clang-cl-release && cmake --build --preset windows-clang-cl-release"
-```
-
-インストール済みパッケージを使う場合は、アプリケーションの CMake から Native target をリンクします。
-
-```cmake
-find_package(AkkaraDB REQUIRED)
-target_link_libraries(my_app PRIVATE AkkaraDB::akkaradb)
-```
-
-## 2. 行を定義してデータベースを開く
-
-保存し、型付きクエリヘルパーから使うフィールドをマクロで登録します。型名の次の引数が主キーです。
+`table` に渡すメンバーポインターで主キーを選びます。以下の集成体では、既定の Boost.PFR によるフィールド検出を使います。二次インデックスは、検索対象の行を書き込む前に登録します。
 
 ```cpp
 #include "akkaradb/AkkaraDB.hpp"
@@ -41,70 +21,43 @@ target_link_libraries(my_app PRIVATE AkkaraDB::akkaradb)
 #include <string>
 
 struct User {
-    uint64_t id;
+    std::uint64_t id;
     std::string email;
     std::string name;
-    uint32_t age;
 };
 
-AKKARADB_ENTITY(User, id, email, name, age)
-
 int main() {
-    auto db = akkaradb::AkkaraDB::open("data/app", akkaradb::StartupMode::NORMAL);
+    auto db = akkaradb::AkkaraDB::open("data/app");
     auto users = db->table<&User::id>("users");
-```
+    users.indexed<&User::email>();
 
-`NORMAL` は組み込み用途の標準プロファイルです。同期 WAL と VersionLog が必要なら `DURABLE`、低オーバーヘッドなローカル用途なら `FAST` を選びます。プロファイルの詳細は [AkkaraDB](/akkaradb-native/ja/api/high-level/akkaradb/) を参照してください。
+    users.put(User{1, "alice@example.test", "Alice"});
 
-## 3. 書き込み、読み取り、走査
-
-`put()` は主キーにより行を insert または置換します。`get()` は `std::optional<T>` を返すため、存在しない場合を明示的に扱います。
-
-```cpp
-    users.put(User{1, "alice@example.test", "Alice", 30});
-
-    if (const auto alice = users.get(1)) {
-        std::cout << alice->name << " is " << alice->age << "\n";
+    if (auto user = users.get(1)) {
+        std::cout << user->name << '\n';
+    }
+    if (auto user = users.findBy<&User::email>("alice@example.test")) {
+        std::cout << user->id << '\n';
     }
 
-    auto rows = users.scanAll();
-    while (rows.hasNext()) {
-        const auto row = rows.next();
-        std::cout << row.value.email << "\n";
+    {
+        auto rows = users.scanAll();
+        while (rows.hasNext()) {
+            std::cout << rows.next().value.email << '\n';
+        }
     }
-```
 
-テーブル名とエンティティのフィールド順序は、保存済みデータの互換性に含まれます。テーブル名の変更やフィールドの並べ替え・型変更は、移行として扱ってください。
-
-## 4. インデックスを使う前に登録する
-
-インデックスはテーブルを開いた直後、インデックス経由で見つけたい行を書き込む前に登録します。登録後の書き込みでは維持されますが、既存行は自動で再構築されません。
-
-```cpp
-    users.indexed<&User::email>()
-         .indexed<&User::age>();
-
-    users.put(User{2, "bob@example.test", "Bob", 24});
-
-    if (const auto bob = users.findBy<&User::email>("bob@example.test")) {
-        std::cout << bob->name << "\n";
-    }
-```
-
-文字列の接頭辞クエリを頻繁に行う場合は、`prefixIndexed<&Field>()` を別に使います。これは等価検索用の通常インデックスを置き換えません。
-
-## 5. 明示的に閉じる
-
-最後のテーブル操作後に `close()` すると、プロセス終了前に設定済みのフラッシュ / 同期方針が実行されます。
-
-```cpp
     db->close();
 }
 ```
 
+`put()` は主キーを使って行を追加または置換します。`get()` と `findBy()` の戻り値は `std::optional<User>` です。走査カーソルは内側のスコープで破棄してから、データベースを閉じます。
+
+`open(path)` は `StartupMode::NORMAL` を使います。WAL、VersionLog、ストレージの設定は[起動モード](/akkaradb-native/ja/api/high-level/akkaradb/)を参照してください。テーブル名と BinPack のフィールド配置は保存データの契約に含まれます。変更前に[互換性と移行](/akkaradb-native/ja/api/high-level/binpack/)を確認してください。
+
 ## 次に読むもの
 
-- 更新、クエリ、参照、結合、スキーマフックは [高レベル API の使い方](/akkaradb-native/ja/api/high-level/usage/)。
-- 型付き式とインデックス計画は [Query](/akkaradb-native/ja/api/high-level/query/)。
-- バイト指向の保存制御が必要な場合は [低レベル API](/akkaradb-native/ja/api/low-level/)。
-- 別プロセスから HTTP、TCP、gRPC で使う場合は [API サーバー](/akkaradb-native/ja/api/low-level/api-server/)。
+- [PackedTable](/akkaradb-native/ja/api/high-level/packed-table/)で、更新、インデックス登録、行識別子を確認できます。
+- [Query](/akkaradb-native/ja/api/high-level/query/)では、述語、並べ替え、実行計画を扱います。
+- [AkkEngine の使い方](/akkaradb-native/ja/api/low-level/akkengine/usage/)では、キーと値をバイト列で扱います。
+- [Kotlin/JVM 連携](/akkaradb-native/ja/jvm/)では、JVM アプリケーションから Native ライブラリを読み込む方法を説明します。

@@ -1,342 +1,168 @@
 ---
 title: Cluster Usage
-description: How to configure AkkEngine cluster nodes and start primary or replica processes.
+description: Configure node identity, placement, replication transport, and cluster startup.
 ---
 
-Use this page when you want to configure cluster membership and start nodes. For runtime internals, routing, wire format, and operational boundaries, see [Cluster Architecture](/akkaradb-native/api/low-level/architecture/cluster/).
+The engine loads the optional Cluster runtime when `components.clusterEnabled` is set. Install the matching Cluster backend next to the native library, or point `cluster.runtimeBackendPath` to the backend. See [Cluster Architecture](/akkaradb-native/api/low-level/architecture/cluster/) for consistency, routing, and recovery.
 
-## What You Must Provide
+## Choose Placement And Consistency
 
-Cluster does not discover peers on its own. Before enabling `components.clusterEnabled`, prepare the pieces that identify the local node and describe the cluster.
-
-| Item | Why it matters |
+| Placement | Setup |
 |---|---|
-| Stable node id | Maps the local process to exactly one `NodeInfo` entry. |
-| Member list | Defines every known node, host, data/API port, replication port, and capability. |
-| Placement mode | Chooses local-only, mirror, or striped key ownership. |
-| Startup role | Explicitly starts the process as Primary or Replica. |
-| Primary endpoint | Lets a Replica find the Primary replication listener. |
-| ACK policy | Decides how much replica confirmation a Primary write waits for. |
-| Transport mode | Chooses plain local/private networking or secure replication. |
+| `STANDALONE` | Use a local engine when replication is unnecessary. |
+| `MIRROR` | All data-bearing nodes store the data set. Non-Raft uses the fixed Primary in the config. Use `RAFT_QUORUM` for data consensus. |
+| `PARTITIONED` | Place full copies on selected holders. `PartitionOptions` sets the replication factor and logical partition count. Data Raft allocates a separate group per logical partition and a placement group. |
+| `STRIPE` | Specify data/parity shards and metadata voters. Set `stripeMetadataPort` on data nodes and dedicated metadata participants, with a distinct endpoint for each. |
 
-Treat Cluster as a replication runtime and placement description. Service discovery, client routing, automated failover, and snapshot orchestration still belong to your server, control plane, or deployment tooling.
+`PRIMARY_ACK`, `ASYNC`, and `RAFT_QUORUM` select data acknowledgement semantics. STRIPE metadata has its own Raft quorum. The public `RaidOptions` presets normalize to placement and policy fields. RAID.1 uses fixed-Primary MIRROR with WAL. RAID.0, RAID.5, RAID.6, and RAID.10 use STRIPE geometry.
 
-## Choose A Mode
+| Preset | Placement | Requirements and limits |
+|---|---|---|
+| RAID.0 | `k` STRIPE data shards, no parity | At least two data shards. Reads require every logical shard. |
+| RAID.1 | Fixed-Primary MIRROR | At least two data-bearing nodes and WAL. Waits for durable ACKs from live replicas. Primary-local durable writes may still succeed in degraded mode. |
+| RAID.5 | `k` data shards and one parity shard | At least two data shards and three data-bearing nodes. Can read with one missing shard if the remainder and authority are available. |
+| RAID.6 | `k` data shards and two parity shards | At least two data shards and four data-bearing nodes. Can read with two missing shards if the remainder and authority are available. |
+| RAID.10 | Two copies per logical data shard | At least two shard pairs. One surviving copy per pair is required. Failure tolerance depends on which copies are lost. |
 
-`ReplicationMode` controls placement and is stored in `ClusterConfig`.
+Choose an ACK stage based on the failures the caller must tolerate. `AckPolicyMode::NONE` or `WriteConsistency::LOCAL` returns on local completion. Legacy `AckPolicyMode::QUORUM` needs an explicit replica count, while `WriteConsistency::ALL_CONFIGURED` waits for configured targets. Choose `AckStage::DURABLE` when each acknowledgement must include a storage sync. An error from `AckTimeoutAction::FAIL_WRITE` means the required acknowledgement boundary was not established. Use the outcome and request information to decide how to recover.
 
-| Mode | Meaning |
+| Goal | Non-Raft settings |
 |---|---|
-| `STANDALONE` | Local-only operation. Replication is not required. |
-| `MIRROR` | Writes are routed to every data-bearing node. |
-| `STRIPE` | Each key is routed to one data-bearing node using deterministic rendezvous hashing. |
+| Wait only for the local policy | `WriteConsistency::LOCAL`, or a legacy `AckPolicyMode::NONE` policy. |
+| Wait until replicas apply the record | Legacy `AckPolicyMode::ALL_TARGETS` with `AckStage::APPLIED`. Use `ALL_CONFIGURED` for an explicit requirement that includes offline configured targets. |
+| Wait for one durable Replica | `WriteConsistency::ONE_REPLICA` and `AckStage::DURABLE`, or legacy `AckPolicyMode::QUORUM` with `quorum = 1` and `AckStage::DURABLE`. |
 
-`STRIPE` does not move existing data when the node set changes. Treat membership changes in striped deployments as an operational migration.
+Set `cluster.runtime.clusterGroupId` to the same explicit nonzero value on each PARTITIONED or STRIPE node. For PARTITIONED data Raft, allocate `partitionCount + 1` consecutive ports from each node's `partitionReplBasePort` and avoid overlapping other endpoints. Choose `hostId` and `siteId` labels for the actual failure domains. `FaultDomainOptions` can require distinct hosts/sites and a surviving quorum after the loss of one site. `config.availability()` describes configured placement, while `stats().cluster` reports runtime observations.
 
-### Mode Selection Guide
+## Provision Identity And Membership
 
-| Goal | Start with | Notes |
-|---|---|---|
-| Single process or local tests | `STANDALONE` | Keeps Cluster disabled or local-only. |
-| Keep the same write stream on more than one node | `MIRROR` | Primary ships entries and blob payloads to Replica nodes. |
-| Assign each key to one data-bearing owner | `STRIPE` | Routing is deterministic, but migration is external. |
-| Automatic scale-out or rebalancing | External control plane | Cluster currently exposes primitives, not an autoscaling system. |
+Each process needs its own `dataDir`. The default `node.id` is a binary native `uint64_t` with a nonzero value. A new local store generates an ID if the file is absent. For a new cluster installation, provision IDs before clustered startup or use the generated IDs when constructing membership. Keep the identity with the store. The local ID must match a member of the config.
 
-For the current runtime, `MIRROR` is the most direct replicated deployment. `STRIPE` is useful when you are building an upper layer that can route clients, control membership changes, and handle data movement deliberately.
+Create one `ClusterConfig` and save the same configuration for all nodes using `ClusterConfig::save(path, config)`. Construction normally assigns a random 128-bit cluster ID. Constructing it separately on each node produces distinct clusters even if the addresses match. `AkkEngine` uses `opts.cluster.config` when present and otherwise loads `paths.clusterConfigPath`, which defaults to `<dataDir>/cluster.akcc`.
 
-## Choose Startup Roles
+`NodeInfo::host` and `replPort` advertise the native peer endpoint. `dataPort` supplies the default TCP port in client routing hints. Set runtime `apiEndpoints` for other public transport ports, and enable [API Server](/akkaradb-native/api/low-level/api-server/usage/) separately to start listeners.
 
-`NodeStartupRole` is explicit for non-standalone modes.
+## Two-Node Loopback MIRROR
 
-| Startup role | Runtime role | Notes |
-|---|---|---|
-| `PRIMARY` | `PRIMARY` | The local node must exist in config and have `COORDINATOR_ELIGIBLE`. |
-| `REPLICA` | `REPLICA` | The runtime must resolve a primary node id, host, and replication port. |
-| `AUTO` | rejected for `MIRROR` / `STRIPE` | Automatic role selection is not implemented for clustered modes. |
-
-Primary and replica are runtime roles. They are separate from placement mode: a mirrored cluster still has a primary process shipping writes and one or more replica processes consuming them.
-
-## Minimal Two-Node Rollout
-
-For a first replicated setup, keep the shape simple and explicit.
-
-| Step | Node 1 | Node 2 |
-|---|---|---|
-| Create `node.id` | `1` | `2` |
-| Write `cluster.akcc` | Same two-node membership | Same two-node membership |
-| Startup role | `PRIMARY` | `REPLICA` |
-| Primary id | `1` | `1` |
-| Replication port | Listen on node 1 `replPort` | Connect to node 1 `replPort` |
-| Data directory | Dedicated node 1 directory | Dedicated node 2 directory |
-
-Keep each process on its own `dataDir`. Do not point two nodes at the same WAL, SST, blob, or VersionLog files.
-
-## Prepare Node Identity
-
-Every engine instance has a stable numeric node id. `AkkEngine::open()` loads it from `paths.nodeIdPath`; if the file is missing, it creates a random non-zero `uint64_t` and writes it to disk.
-
-When `paths.dataDir` is set, the default path is:
-
-```text
-<dataDir>/node.id
-```
-
-For non-standalone modes, that id must match one `NodeInfo::nodeId` in `ClusterConfig`. In practice, create or copy `node.id` before first clustered startup, or read the generated id and add it to the config before enabling `components.clusterEnabled`.
-
-`node.id` is local identity, not a generated cluster membership service. If you delete it and let the engine create another id, the process may no longer match the node entry that other peers expect.
-
-## Define Cluster Config
-
-Cluster configuration is represented by `cluster::ClusterConfig`. It stores node ids, peer hosts, data/API ports, replication ports, node capabilities, placement mode, and acknowledgement policy.
+This example provisions two fresh directories. Call `provisionLoopbackMirror()` once, then start two processes that retain the engine returned by `openLoopbackMirrorNode(true)` and `openLoopbackMirrorNode(false)` respectively. Send writes to the Primary once both nodes are live. The first coordinator-eligible data node becomes the configured Primary in this non-Raft config. The example requires a durable ACK from the configured Replica, and an ACK failure can leave an operation outcome to be resolved.
 
 ```cpp
 #include "akk/engine/AkkEngine.hpp"
-#include "akk/engine/cluster/ClusterConfig.hpp"
 
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
 #include <utility>
-#include <vector>
 
 namespace engine = akkaradb::engine;
 namespace cluster = akkaradb::engine::cluster;
+namespace fs = std::filesystem;
 
-cluster::ClusterConfig makeConfig() {
-    std::vector<cluster::NodeInfo> nodes{
+void provisionLoopbackMirror() {
+    const cluster::ClusterConfig config{
         {
-            .nodeId = 1,
-            .host = "127.0.0.1",
-            .dataPort = 7070,
-            .replPort = 7170,
-            .capabilities = cluster::COORDINATOR_ELIGIBLE | cluster::DATA_BEARING,
+            {.nodeId = 1, .host = "127.0.0.1", .dataPort = 7070, .replPort = 7170,
+             .capabilities = cluster::COORDINATOR_ELIGIBLE | cluster::DATA_BEARING},
+            {.nodeId = 2, .host = "127.0.0.1", .dataPort = 7071, .replPort = 7171},
         },
-        {
-            .nodeId = 2,
-            .host = "127.0.0.1",
-            .dataPort = 7071,
-            .replPort = 7171,
-            .capabilities = cluster::DATA_BEARING,
-        },
-    };
-
-    cluster::AckPolicy ack{};
-    ack.mode = cluster::AckPolicyMode::ALL_TARGETS;
-    ack.stage = cluster::AckStage::APPLIED;
-
-    return cluster::ClusterConfig{
-        std::move(nodes),
         cluster::ReplicationMode::MIRROR,
-        ack,
+        cluster::AckPolicy{.mode = cluster::AckPolicyMode::ALL_TARGETS,
+                           .stage = cluster::AckStage::DURABLE},
+        cluster::ConsistencyOptions{
+            .writeConsistency = cluster::WriteConsistency::ALL_CONFIGURED,
+            .ackTimeoutAction = cluster::AckTimeoutAction::FAIL_WRITE,
+        },
     };
+
+    const auto provision = [&](const fs::path& dir, std::uint64_t id) {
+        if (fs::exists(dir)) {
+            throw std::runtime_error("cluster test directory already exists");
+        }
+        fs::create_directories(dir);
+        cluster::ClusterConfig::save(dir / "cluster.akcc", config);
+        std::ofstream out(dir / "node.id", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&id), sizeof(id));
+        if (!out) {
+            throw std::runtime_error("failed to write node.id");
+        }
+    };
+
+    provision("data/node-1", 1);
+    provision("data/node-2", 2);
+}
+
+std::unique_ptr<engine::AkkEngine> openLoopbackMirrorNode(bool primary) {
+    engine::AkkEngineOptions opts;
+    opts.paths.dataDir = primary ? "data/node-1" : "data/node-2";
+    opts.components.clusterEnabled = true;
+    opts.components.blobEnabled = false;
+    opts.cluster.runtime.startupRole = primary ? cluster::NodeStartupRole::PRIMARY
+                                               : cluster::NodeStartupRole::REPLICA;
+    opts.cluster.runtime.transportMode = cluster::TransportMode::PLAIN;
+    opts.cluster.runtime.replBindHost = "127.0.0.1";
+    return engine::AkkEngine::open(std::move(opts));
 }
 ```
 
-`NodeInfo::host` is the address peer nodes use. `replPort` is the replication listener port. `dataPort` is recorded as the public data/API port for that node; it does not start the API server by itself.
+In non-Raft MIRROR, the Replica can resolve its Primary from the shared config. Any explicit runtime Primary ID must agree with the stored one. Start the first deployment with explicit roles. `AUTO` for fixed-Primary MIRROR follows a matching valid persisted lease when available. Data Raft has a separate election path governed by `FailoverPolicy`.
 
-### Save A Durable Config
+## Configure Replication Transport
 
-`ClusterConfig` can be saved and loaded independently from `EngineOptions`. Store the same membership view on every node, then select the local role at runtime.
+`SECURE` is the default. Each node uses a persistent identity seed, with `<dataDir>/cluster.identity` as the usual default. Prepare the identities and distribute the corresponding **public** keys as `cluster.runtime.secure.pinnedPeers` before startup. Keep the seed private and durable. Replacing it changes the key peers expect.
 
-```cpp
-cluster::ClusterConfig cfg = /* build or load from your own config source */;
-cfg.save("data/node-1/cluster.akcc");
-cfg.save("data/node-2/cluster.akcc");
-```
+`akkaradb::crypto::IdentityStore` from `akk/crypto/Identity.hpp` can load or provision the seed at the intended path. Use `loadOrCreate().publicKey` for the raw key in `ClusterPeerPublicKeyPin`, paired with the configured numeric `NodeInfo::nodeId`. Preserve the seed file on that node. In fixed-Primary MIRROR, `secure.expectedPrimaryNodeId` can assert which Primary the Replica expects. With `QUORUM_FENCED`, pin every authority voter as well, including authority-only witnesses.
 
-Then point each process at its local copy:
-
-```cpp
-EngineOptions opts;
-opts.components.clusterEnabled = true;
-opts.paths.dataDir = "data/node-2";
-opts.paths.clusterConfigPath = "data/node-2/cluster.akcc";
-```
-
-`cluster.akcc` stores the durable membership, placement, capabilities, and ACK policy. Runtime-only values such as local startup role, secure pins, primary overrides, and bind host stay in `EngineOptions`.
-
-## Start A Primary
-
-Enable the cluster component before `AkkEngine::open()`. The engine uses `opts.cluster.config` when provided; otherwise it loads `paths.clusterConfigPath`.
-
-```cpp
-engine::AkkEngineOptions opts;
-opts.paths.dataDir = "data/node-1";
-opts.paths.nodeIdPath = "data/node-1/node.id";
-opts.components.clusterEnabled = true;
-
-opts.cluster.config = makeConfig();
-opts.cluster.runtime.startupRole = cluster::NodeStartupRole::PRIMARY;
-opts.cluster.runtime.transportMode = cluster::TransportMode::PLAIN;
-opts.cluster.runtime.replBindHost = "127.0.0.1";
-
-auto db = engine::AkkEngine::open(std::move(opts));
-```
-
-Primary startup fails if the local node id is missing from config or the local node is not `COORDINATOR_ELIGIBLE`. The replication listener uses the local node's configured `replPort`.
-
-Only one process should be started as Primary for a given write stream. The current Cluster runtime does not provide leader election or fencing, so preventing split-brain is the responsibility of the deployment layer.
-
-## Start A Replica
-
-Replica startup needs a primary id. If `primaryNodeId` exists in `ClusterConfig`, the runtime can fill `primaryHost` and `primaryReplPort` from that config entry.
-
-```cpp
-engine::AkkEngineOptions opts;
-opts.paths.dataDir = "data/node-2";
-opts.paths.nodeIdPath = "data/node-2/node.id";
-opts.components.clusterEnabled = true;
-
-opts.cluster.config = makeConfig();
-opts.cluster.runtime.startupRole = cluster::NodeStartupRole::REPLICA;
-opts.cluster.runtime.primaryNodeId = 1;
-opts.cluster.runtime.transportMode = cluster::TransportMode::PLAIN;
-
-auto db = engine::AkkEngine::open(std::move(opts));
-```
-
-You can override primary resolution directly:
-
-```cpp
-opts.cluster.runtime.primaryNodeId = 1;
-opts.cluster.runtime.primaryHost = "10.0.0.10";
-opts.cluster.runtime.primaryReplPort = 7170;
-```
-
-Replica startup fails when the primary id is missing, points at the local node, is not coordinator-eligible, or cannot resolve to a host and replication port.
-
-The replica client reconnects in the background. If a connection attempt or handshake fails, it waits about 200 ms and tries again while the engine remains open.
-
-## Add Or Restart A Replica
-
-Use this path when the Replica is new or has been down only briefly enough for an external snapshot or the in-memory catch-up window to cover the gap.
-
-1. Stop writes or take a consistent source copy if the Replica needs a fresh snapshot.
-2. Create a dedicated `dataDir` and stable `node.id` for the Replica.
-3. Place a `cluster.akcc` that includes both the Primary and the Replica.
-4. Start the process with `NodeStartupRole::REPLICA` and the expected `primaryNodeId`.
-5. Watch logs and stats until the Replica has connected and applied new entries.
-
-The Primary keeps only a short in-memory entry buffer. A Replica that missed more history than that buffer contains needs an external data copy before reconnecting.
-
-## Stop Or Remove A Replica
-
-For a planned removal:
-
-1. Stop the Replica process.
-2. Update the durable cluster config used by the remaining nodes.
-3. Restart or reload the processes according to your deployment model.
-4. Review the Primary ACK policy. `ALL_TARGETS` and `QUORUM` depend on live replica counts.
-5. Remove or archive the Replica data directory only after you no longer need it for recovery.
-
-Current membership changes are configuration changes. Cluster does not rebalance striped data or migrate files automatically.
-
-## Configure ACK Policy
-
-`AckPolicy` controls how long primary writes wait for replica confirmation.
-
-| Policy | Meaning |
+| Role or mode | Required peer pins |
 |---|---|
-| `NONE` | Do not wait for replica acknowledgements. |
-| `ALL_TARGETS` | Wait until every currently live replica has acknowledged the sequence. |
-| `QUORUM` | Wait until at least `quorum` live replicas have acknowledged the sequence. |
+| Non-Raft MIRROR Primary | Each data Replica |
+| Non-Raft MIRROR Replica | The configured Primary |
+| PARTITIONED and data Raft | Other data peers |
+| STRIPE | Other data nodes and dedicated metadata voters |
 
-`AckStage` controls what the acknowledgement means.
+`PLAIN` accepts only advertised loopback and validated LAN-style addresses. Reachability on a private network gives no authentication or confidentiality. Use it only when every process that can reach the listener is trusted. Cluster SECURE identity is distinct from client-facing API TLS certificates.
 
-| Stage | Replica behavior |
-|---|---|
-| `RECEIVED` | ACK after receiving and decoding the entry bytes. |
-| `APPLIED` | ACK after applying the entry to the local engine. |
-| `DURABLE` | Force local durability sync, then ACK. |
+## Enable Native Raft Transactions
 
-Higher stages give stronger confirmation and higher write latency. Blob frames are sent to replicas but are not waited on by the entry acknowledgement policy.
-
-### ACK Policy Examples
+For a MIRROR Raft or PARTITIONED Raft deployment, configure the following on each participating node before opening it. This assumes the shared configuration already selects `RAFT_QUORUM` and the node uses persistent storage. Keep `paths.transactionDir` with the database. When derived from `dataDir`, it defaults to the `transactions` subdirectory.
 
 ```cpp
-cluster::AckPolicy fireAndForget;
-fireAndForget.mode = cluster::AckPolicyMode::NONE;
-
-cluster::AckPolicy appliedOnAll;
-appliedOnAll.mode = cluster::AckPolicyMode::ALL_TARGETS;
-appliedOnAll.stage = cluster::AckStage::APPLIED;
-
-cluster::AckPolicy oneDurableReplica;
-oneDurableReplica.mode = cluster::AckPolicyMode::QUORUM;
-oneDurableReplica.quorum = 1;
-oneDurableReplica.stage = cluster::AckStage::DURABLE;
+opts.components.walEnabled = true;
+opts.runtime.recoverWal = true;
+opts.runtime.recoverSst = true;
+opts.cluster.runtime.readMode = cluster::ClusterReadMode::OWNER_LINEARIZABLE;
+opts.cluster.runtime.transactions.mode = cluster::ClusterTransactionMode::TWO_PHASE_COMMIT;
+if (opts.components.blobEnabled) {
+    opts.cluster.runtime.raftBlobPolicy = cluster::RaftBlobPolicy::RAFT_LOG;
+}
 ```
 
-`DURABLE` asks the Replica to force its local durability path before ACKing. It is the strongest built-in stage, but it is also the most expensive. Choose it for flows where recovery semantics matter more than write latency.
+Use `AkkEngine::begin()` with the usual Native transaction operations. Confirm an uncertain result with `transactionOutcome(id)` before resubmitting business writes. See [2PC Transactions](/akkaradb-native/api/low-level/architecture/cluster/#2pc-transactions) for reservations and recovery.
 
-## Configure Secure Transport
+## Operate And Recover
 
-`TransportMode::SECURE` uses the native secure channel before replication frames are exchanged. If `secure.identitySeedPath` is empty and `paths.dataDir` is set, the runtime uses:
+- Keep the node's database and cluster metadata together during restarts. Track connection and recovery state before admitting traffic. A bootstrapping Replica becomes an ACK target once it enters the live set.
+- Reconnect normally attempts retained history catch-up and can use snapshot recovery where supported. If the runtime rejects a history divergence or recovered storage is behind its durable replication frontier, preserve the databases and repair them offline before clearing the recovery marker.
+- Treat node replacement as a configuration transition. Use the applicable Native membership/placement operations and quorum policy. Fixed-Primary MIRROR promotion requires the approved fencing path, previous epoch/Primary, and expected durable sequence. Updating client routing alone cannot promote a node.
+- Keep participant cluster config, wire implementations, and optional backend binaries compatible during upgrades. A recreated config has a new identity unless the configuration explicitly preserves its cluster ID.
 
-```text
-<dataDir>/cluster.identity
-```
-
-```cpp
-opts.cluster.runtime.transportMode = cluster::TransportMode::SECURE;
-opts.cluster.runtime.secure.identitySeedPath = "data/node-1/cluster.identity";
-opts.cluster.runtime.secure.expectedPrimaryNodeId = 1;
-```
-
-`TransportMode::PLAIN` is allowed only when every advertised node host is loopback, link-local, unique-local IPv6, or private IPv4. Public/WAN hosts are rejected and should use `SECURE`.
-
-### Pin Primary Identity
-
-For secure replication, a Replica can require the Primary to match the expected node id:
-
-```cpp
-opts.cluster.runtime.primaryNodeId = 1;
-opts.cluster.runtime.secure.expectedPrimaryNodeId = 1;
-```
-
-For stricter peer validation, populate `pinnedPeers` with the expected public key for each cluster node id. The key is derived from that node's `cluster.identity` seed. Keep the identity seed durable and backed up; replacing it changes the node's secure identity.
-
-## Durable Files
-
-When `paths.dataDir` is set, cluster-related paths default to:
-
-| Path | Default |
+| Symptom | What to check |
 |---|---|
-| `paths.clusterConfigPath` | `<dataDir>/cluster.akcc` |
-| `paths.nodeIdPath` | `<dataDir>/node.id` |
-| Cluster manifest | `<dataDir>/cluster.akmf` |
-| Secure identity seed | `<dataDir>/cluster.identity` when secure mode needs a default |
+| The backend cannot load | The Cluster shared library matches the Native core, and `runtimeBackendPath` points to the intended library. |
+| A node fails config or role validation | The binary `node.id` matches the shared configuration. The configured Primary has the necessary capabilities. Advertised endpoints and mode-specific ports are unique. |
+| A peer repeatedly reconnects | Check the replication port, cluster ID, config fingerprint, liveness parameters, transport mode and required public-key pins. |
+| Writes wait for ACKs | Check whether enough configured or live replicas can acknowledge the selected stage. Rebuilding replicas join the live ACK set after catch-up. |
+| A node reports `REPLICATION_DIVERGENCE` | Preserve database and cluster state for offline repair. Inspect the `.replication-frontier` and `.replication-recovery-required` sidecars of the non-Raft membership path. |
 
-`cluster.akcc` stores membership and policy. Runtime-only values such as `replBindHost`, primary overrides, secure pins, and transport mode are not serialized into the cluster config.
+Keep `node.id`, `cluster.akcc`, and any `cluster.identity` with that node's data. Non-Raft also uses a membership file, normally `cluster.membership` under `dataDir`. The manager records local role and lease observations in `cluster.akmf`. A backup needs a coherent storage image and any enabled WAL, SST, manifest, VersionLog, Blob, and transaction state. Do not overwrite a recipient's identity with another node's identity.
 
-## Operational Playbooks
+### Restart Or Replace A Replica
 
-### Planned Replica Restart
+For a planned restart, retain the node ID, secure identity, and database. Restart with the same role in fixed-Primary MIRROR and monitor catch-up from the persisted applied sequence. To provision a new Replica, assign a new identity and include it in the appropriate membership configuration before admitting peer traffic. Check the applicable quorum and ACK thresholds before taking an existing Replica offline. A temporary disconnection changes the live set. Removing a configured member requires a mode-appropriate membership change.
 
-Stop the Replica, keep its data directory intact, and start it again with the same `node.id` and config. If the outage is short, the Primary may replay buffered entries during handshake. If it was long, refresh the Replica from a snapshot before reconnecting it.
+Use `reconfigureCluster()` for supported Native placement changes. Data Raft voting changes require the configured joint-consensus policy. Use learner catch-up before promotion if your policy enables learners. STRIPE placement changes use the metadata quorum and deployment-specific transfer and interruption settings. Plan updates to advertised endpoints and client routing together with the data transition.
 
-### Primary Process Restart
+### Restart Or Promote A Primary
 
-Stop writes before restarting the Primary. Start it again with the same `node.id`, config, and `PRIMARY` role. Replicas reconnect in the background and resume from their last local sequence within the available catch-up window.
-
-### Manual Failover
-
-Promoting another node is an operational procedure, not automatic runtime behavior. Choose the target, ensure its data is current enough for your application, update the config and client routing, then start exactly one process as `PRIMARY`.
-
-## Startup Failure Checklist
-
-| Symptom | Check |
-|---|---|
-| `selfNodeId not found` | The binary `node.id` value does not match any `NodeInfo::nodeId`. |
-| Primary startup is rejected | The local node does not have `COORDINATOR_ELIGIBLE`. |
-| Replica startup is rejected | `primaryNodeId` is missing, equals local node id, or resolves to a non-coordinator node. |
-| Config load fails | `cluster.akcc` is missing, truncated, wrong version, or has a CRC mismatch. |
-| Plain transport is rejected | One or more `NodeInfo::host` values are public/WAN addresses. |
-| Cluster backend is unavailable | The cluster runtime backend was not linked or could not be loaded from `runtimeBackendPath`. |
-
-## Runtime Checklist
-
-| Symptom | Check |
-|---|---|
-| Replica keeps reconnecting | Primary host, `replPort`, transport mode, and secure identity expectations. |
-| Writes do not wait for replicas | `AckPolicyMode` may be `NONE`, or no live replicas satisfy the policy. |
-| `QUORUM` never completes | `quorum` may be larger than the number of connected replicas that can ACK the chosen stage. |
-| Blob data is missing after reconnect | Blob frames are not retained in the Primary catch-up buffer; use snapshot/copy for long gaps. |
-| Striped reads miss data after membership change | `STRIPE` ownership changed without an external migration. |
+For a restart of the configured non-Raft MIRROR Primary, keep the same database and identity and let replicas reconnect. For a replacement, quiesce writes, verify the candidate's durable storage sequence, and carry out the documented fencing policy before starting the new Primary. Create one replacement configuration preserving the cluster ID. Provide the previous Primary ID, previous epoch and candidate's expected durable sequence through `cluster.runtime.mirrorPromotion` for the authorized transition. Bring nodes back with explicit roles. Changing only `primaryNodeId` rejects an existing membership record for a different Primary. For data Raft, use the election or leadership transfer path defined by its failover policy.

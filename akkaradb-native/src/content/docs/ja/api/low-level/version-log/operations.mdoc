@@ -26,6 +26,9 @@ VersionLog の状態は主に `AkkEngine::stats().vlog` から確認します。
 
 `akkaradb_vlog_tool` 実行ファイルは、正本である VersionLog セグメントを検証し、派生サイドカーインデックスを再構築できます。
 
+
+ライブエンジンを停止するか、整合したバックアップを使って実行してください。保守ツールは復旧中に末尾の切り詰めやサイドカーの更新を行う場合があります。
+
 ```text
 akkaradb_vlog_tool validate --log <path> [--json]
 akkaradb_vlog_tool rebuild-indexes --log <path> [--json]
@@ -58,6 +61,10 @@ wal/
 sstable/
 manifest.akmf
 blobs/
+transactions/
+rollback-journal.akrb
 ```
 
 `.akvidx` サイドカーは起動と読み取りの高速化には有用ですが、正本ではなく再構築できます。
+
+世代レイアウトを使っている場合は、アクティブ世代のファイルと `current.akgen` をそろえて保存してください。WAL の復旧中に補完が保留された場合は、`versionlog-supplement.pending` を含む WAL ディレクトリも必要です。

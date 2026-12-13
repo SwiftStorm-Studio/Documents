@@ -1,0 +1,60 @@
+---
+title: ビルドとインストール
+description: AkkaraDB Native のビルド構成、C++ SDK のインストール、ライブラリの配置。
+---
+
+## ツールチェーンとビルド構成
+
+Native のビルドには CMake 4.1 以降と、C++23 標準ライブラリを利用できる LLVM Clang が必要です。Windows では Visual Studio の開発者シェルで `clang-cl` を実行し、Windows SDK と MSVC のライブラリを使います。Linux/macOS では `clang` と `clang++` を使います。初回の構成時には Boost.PFR、zstd、Monocypher、Mbed TLS などのソースを取得します。
+
+| CMake オプション | 用途 |
+|---|---|
+| `AKKARADB_BUILD_SHARED_LIBS` | エンジンを共有ライブラリとしてビルドします。既定で有効です。 |
+| `AKKARADB_BUILD_JNI` | JNI ブリッジをビルドします。JDK が必要です。C++ のみで使う場合は `OFF` にできます。 |
+| `AKKARADB_BUILD_API_SERVERS` | API コアと、選択した HTTP、TCP、gRPC のライブラリをビルドします。組み込み用 SDK では `OFF` にできます。 |
+| `AKKARADB_BUILD_API_HTTP`、`AKKARADB_BUILD_API_TCP`、`AKKARADB_BUILD_API_GRPC` | API サーバーを有効にした場合の通信方式です。最低一つを選びます。gRPC を選ぶと構成時に gRPC と Protobuf を取得する場合があります。 |
+| `AKKARADB_BUILD_TESTS` | リポジトリのテストを CTest に登録します。 |
+
+## 組み込み用の C++ SDK をビルドする
+
+Windows では x64 用の Visual Studio 開発者シェルで実行します。
+
+```powershell
+cmake --preset windows-clang-cl-release -DAKKARADB_BUILD_JNI=OFF -DAKKARADB_BUILD_API_SERVERS=OFF
+cmake --build --preset windows-clang-cl-release --target akkaradb akkaradb_cluster
+cmake --install builds/windows-clang-cl-release --config Release --component SDK --prefix sdk
+```
+
+Linux/macOS では次のように実行します。
+
+```sh
+cmake -S . -B builds/local-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DAKKARADB_BUILD_JNI=OFF -DAKKARADB_BUILD_API_SERVERS=OFF
+cmake --build builds/local-release --target akkaradb akkaradb_cluster
+cmake --install builds/local-release --config Release --component SDK --prefix sdk
+```
+
+SDK コンポーネントには Cluster のライブラリも含まれるため、上のコマンドではエンジンと一緒にビルドします。ローカルデータベースは Cluster を無効にして開けます。API サーバーを有効にした構成では、SDK コンポーネントをインストールする前に選択した API ライブラリもビルドします。
+
+Windows x64 の Ninja/NMake による Release 共有ビルドでは、エンジンに `/O2 + ThinLTO + PGO` を使います。初回は `lld-link`、`llvm-profdata`、LLVM のプロファイリングランタイムを使い、組み込みのキー・値操作と型付きクエリのベンチマークを実行して学習します。学習の入力が変わるまでは、同じビルドディレクトリ内のプロファイルを再利用します。学習を省いて通常の Release ビルドにする場合は `-DAKKARADB_ENABLE_WINDOWS_PGO=OFF` を指定します。
+
+## アプリケーションからリンクする
+
+インストールした CMake パッケージは `AkkaraDB::akkaradb` を提供します。SDK のインストール先を `CMAKE_PREFIX_PATH` に加えます。型付き C++ のサンプルをインストール済み SDK に対してビルドする場合は、互換性のある Boost.PFR のヘッダーも別途用意します。ソースビルドでは取得されますが、SDK には同梱されません。
+
+```cmake
+find_package(AkkaraDB CONFIG REQUIRED)
+find_path(BOOST_PFR_INCLUDE_DIR NAMES boost/pfr.hpp REQUIRED)
+
+target_compile_features(my_app PRIVATE cxx_std_23)
+target_include_directories(my_app PRIVATE "${BOOST_PFR_INCLUDE_DIR}")
+target_link_libraries(my_app PRIVATE AkkaraDB::akkaradb)
+```
+
+共有ビルドでは、実行時にエンジンのライブラリをロードできるようにします。Windows では DLL をアプリケーションの実行ファイルと同じディレクトリに置くか、SDK の `bin` を `PATH` に加えます。バージョン付きのファイル名を維持してください。Cluster や API サーバーを有効にする場合は、それぞれの共有ライブラリもロードできる場所に配置します。[Cluster の使い方](/akkaradb-native/ja/api/low-level/cluster/usage/)と[API サーバーの使い方](/akkaradb-native/ja/api/low-level/api-server/usage/)を参照してください。
+
+## 生成物
+
+- Windows のビルドディレクトリ内の `bin/` にバージョン付き DLL が生成されます。SDK では DLL が `bin/`、インポートライブラリが `lib/`、ヘッダーが `include/` に入ります。
+- 共有 SDK は `akkaradb_package_cxx_sdk` ターゲットでパッケージ化できます。`dist/native/<release-version>/` に OS とアーキテクチャに対応する ZIP を生成します。
+- JNI を有効にした構成では、`akkaradb_jni_dist` ターゲットがブリッジをビルドし、`dist/jni/<release-version>/` にコピーします。配置とバージョンの組み合わせは[Kotlin/JVM 連携](/akkaradb-native/ja/jvm/)を参照してください。
+- 実験的な Clang リライターは [Query](/akkaradb-native/ja/api/high-level/query/)で説明します。通常のビルドでも型付き C++ クエリを使えます。

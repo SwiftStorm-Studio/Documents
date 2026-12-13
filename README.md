@@ -13,6 +13,14 @@ Both projects use the same header, search, language selector, and light/dark/OLE
 ## Local preview
 
 ```bash
+npm --prefix akkaradb-native ci
+npm run dev:akkaradb-native
+```
+
+Open `http://127.0.0.1:4321/akkaradb-native/` for the Native documentation or
+`http://127.0.0.1:4321/akkaradb-native/ja/` for its Japanese pages.
+
+```bash
 npm --prefix yacla ci
 npm run dev:yacla
 ```

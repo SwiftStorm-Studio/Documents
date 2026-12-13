@@ -18,7 +18,7 @@ API サーバーのコードは `akkara/akkserver/` にあり、AGPLv3 で別ラ
 | バックエンド | 役割 |
 |---|---|
 | HTTP | 手元での確認、スクリプト、簡単なサービス境界。 |
-| TCP | 高スループットクライアント向けのコンパクトな AK5 バイナリプロトコル。 |
+| TCP | コンパクトな AK1 バイナリプロトコル、バージョン 1。 |
 | gRPC | Protobuf/gRPC サポートがある場合の型付き RPC インターフェイス。 |
 
 どの通信方式も、最終的には同じ `AkkEngine` 操作へ対応付けられます。API サーバーはスキーマ認識を追加しません。キーと値は生のバイト列のままです。
@@ -34,7 +34,7 @@ HTTP レスポンスボディは、明示的にテキストを返すエンドポ
 | `/v1/scan` | `[count:u32le][truncated:u8]{row}*`。 |
 | `/v1/history` | `[count:u32le][truncated:u8]{entry}*`。 |
 | `/v1/batchGet` | `[count:u32le]{[status:u8][value_len:u32le][value bytes]}*`。 |
-| `/v1/stats` | コンパクトなリトルエンディアン形式の `EngineStats` スナップショット。 |
+| `/v1/stats` | リトルエンディアンのコンパクトな統計。`format=json` で standalone 統計の JSON を選択。 |
 
 scan の行は次の形です。
 
@@ -77,11 +77,11 @@ HTTP ストリーミングはサーバーからの返し方を変えるだけで
 
 ## TCP プロトコル
 
-TCP 通信方式は AK5 バイナリフレームを使います。リクエストフレームは 16 バイトのヘッダーから始まります。
+TCP 通信方式は AK1 バイナリフレームを使います。リクエストフレームは 16 バイトのヘッダーから始まります。
 
 ```text
-char[4] magic = "AK5Q"
-u8      version = 2
+char[4] magic = "AK1Q"
+u8      version = 1
 u8      opcode
 u32     request_id
 u16     key_len
@@ -91,7 +91,7 @@ u32     val_len
 レスポンスフレームは 13 バイトのヘッダーから始まります。
 
 ```text
-char[4] magic = "AK5S"
+char[4] magic = "AK1S"
 u8      status
 u32     request_id
 u32     val_len
@@ -133,6 +133,15 @@ TCP リクエストは次の形です。
 | `0x10` | `STATS` |
 | `0x11` | `SCAN_STREAM` |
 | `0x12` | `HISTORY_STREAM` |
+| `0x13` | `RUN_BLOB_GC` |
+| `0x14` | `PUT_HINTED` |
+| `0x15` | `REMOVE_HINTED` |
+| `0x16` | `TX_BEGIN` |
+| `0x17` | `TX_COMMIT` |
+| `0x18` | `TX_ROLLBACK` |
+| `0x19` | `TX_ACTIVE` |
+| `0x1A` | `TX_EXEC` |
+| `0x1B` | `STATS_JSON` |
 
 status の値は次の通りです。
 
@@ -140,6 +149,12 @@ status の値は次の通りです。
 |---:|---|
 | `0x00` | OK |
 | `0x01` | 見つからない |
+| `0x02` | `ROUTING_ERROR`。ペイロードは JSON。 |
+| `0x03` | `TX_NOT_FOUND` |
+| `0x04` | `TX_BUSY` |
+| `0x05` | `TX_CONFLICT` |
+| `0x06` | `TX_OUTCOME_UNKNOWN` |
+| `0x07` | `TX_UNAVAILABLE` |
 | `0xFF` | エラー |
 
 `request_id` はレスポンスへそのまま返されます。1 つの接続で複数のリクエストをパイプライン処理する場合、レスポンスの対応付けに使います。
@@ -154,11 +169,12 @@ status の値は次の通りです。
 | `COUNT` | `startKey` | `endKey` |
 | `SCAN` | `startKey` | `[limit:u32le][endKey bytes]`。`limit = 0` は無制限 |
 | `BATCH_PUT`, `BATCH_GET` | 空 | バッチペイロード |
-| `FORCE_SYNC`, `FORCE_FLUSH`, `STATS`, `PING` | 空 | 空 |
+| `PUT_HINTED`、`REMOVE_HINTED` | 対象キー | `[fp64:u64le][miniKey:u64le]`。`PUT_HINTED` の場合は後ろに値を追加。 |
+| `FORCE_SYNC`、`FORCE_FLUSH`、`RUN_BLOB_GC`、`STATS`、`STATS_JSON`、`PING` | 空 | 空 |
 
 TCP の scan レスポンスは `[count:u32le][truncated:u8]{row}*` です。TCP の history レスポンスは `[count:u32le]{entry}*` です。HTTP history と違い、非ストリーミング TCP history には `truncated` バイトがありません。
 
-`SCAN_STREAM` と `HISTORY_STREAM` は、同じ `request_id` を持つ複数の `AK5S` レスポンスを送ります。各レスポンスの値が 1 つのストリームフレームです。
+`SCAN_STREAM` と `HISTORY_STREAM` は、同じ `request_id` を持つ複数の `AK1S` レスポンスを送ります。各レスポンスの値が 1 つのストリームフレームです。
 
 ```text
 [frame_type:u8][payload_len:u32le][payload bytes]
@@ -170,11 +186,33 @@ TCP の scan レスポンスは `[count:u32le][truncated:u8]{row}*` です。TCP
 
 gRPC 通信方式は、同じエンジン操作に対応する単項呼び出しと、scan/history 向けのサーバーストリーミング呼び出しを提供します。サービス名は `akkaradb.grpcapi.v1.AkkaraDB` です。
 
-単項呼び出しは `Ping`、`Put`、`Get`、`Remove`、`Exists`、`Count`、`Scan`、`GetAt`、`History`、`RollbackTo`、`RollbackKey`、`BatchPut`、`BatchGet`、`ForceSync`、`ForceFlush`、`Stats` に対応します。ストリーミング呼び出しは `ScanStream` と `HistoryStream` です。
+スキーマは `akkara/akkserver/proto/akkaradb_grpc.proto` です。単項呼び出しは、バイト列のキー・値操作、ヒント付き put/remove、バッチ、履歴と詳細結果を含むロールバック、サーバーのトランザクション、同期、フラッシュ、Blob GC、統計に対応します。ストリーミングには `ScanStream`、`HistoryStream`、`ScanTransactionStream` があります。エンジンが管理するサーバーでは、送信と受信それぞれに 1 メッセージ当たり 64 MiB の上限があります。
 
 gRPC はビルド構成に依存します。Protobuf/gRPC サポートがない場合、gRPC バックエンドは実際のサーバー通信方式として利用できません。gRPC には、`api.grpcPort`、`api.grpcWorkerThreads`、`api.grpcCompletionQueues`、`api.grpcMinPollers`、`api.grpcMaxPollers`、`api.grpcMaxConcurrentStreams`、`api.grpcResourceQuotaBytes`、`api.grpcMaxBatchItems`、`api.grpcMaxScanItems`、`api.grpcMaxHistoryEntries` が反映されます。
 
-`api.transportMode == TLS` の場合、gRPC は `api.tls.certPath`、`api.tls.keyPath`、`api.tls.caPath` を使います。`api.tls.verifyPeer` が true で CA パスが設定されている場合、クライアント証明書が要求されます。
+`api.transportMode == TLS` の場合、gRPC で暗号化された資格情報を使うには `api.tls.certPath` と `api.tls.keyPath` の両方が必要です。片方だけを指定するとエラーになり、両方とも空の場合は非暗号化の資格情報を使います。証明書と鍵に加え、CA パスと `api.tls.verifyPeer = true` を指定すると、検証済みのクライアント証明書を要求します。
+
+## Standalone トランザクション
+
+Standalone エンジンでは、HTTP、TCP、gRPC が同じセッションレジストリを使います。16 バイトのハンドルはそのエンジンの接続や通信方式をまたいで使用できます。一つのハンドルを同時に取得できる操作は一つです。ストリーミングトランザクションの scan は終了までハンドルを保持します。期限切れやエンジン終了時に、放棄されたセッションと読み取りスナップショットを解放します。
+
+| 通信方式 | 開始・制御 | データ操作 |
+|---|---|---|
+| HTTP | `POST /v1/transaction/begin` の空ボディまたはバイト値 `0` は Serializable、`1` は Snapshot Isolation。返されたハンドルを 32 桁の 16 進数にして、`commit`、`rollback`、`active` へ `X-Akkara-Transaction` で送信。 | `/v1/transaction/*` の専用ルートへ対応するメソッド、パラメータ、ボディを送信。 |
+| TCP | `TX_BEGIN` は空キーと同じ任意の分離レベルバイトを使用。`TX_COMMIT`、`TX_ROLLBACK`、`TX_ACTIVE` は空キーと 16 バイトの生のハンドルを使用。 | `TX_EXEC` は元のキーと `[handle:16][inner opcode:u8][original payload]` を使用。成功時は内側の操作の形式で応答。 |
+| gRPC | `BeginTransaction`、`CommitTransaction`、`RollbackTransaction`、`TransactionActive` が生のハンドルを含む型付きメッセージを使用。 | `ExecuteTransaction` はハンドルと一つの操作を指定。`ScanTransactionStream` はトランザクションの scan をストリーミング。 |
+
+データ操作は get、put、remove、exists、batch get、count、scan に対応します。HTTP の 409 は使用中または楽観的分離の競合、410 はデータ操作や終了時の無効ハンドル、503 はセッションが利用できないことを示します。コミット結果が不明な場合は 500 と `TRANSACTION_OUTCOME_UNKNOWN` を返します。TCP は上記のトランザクションステータスを使い、gRPC は楽観的分離の競合で `ABORTED`、コミット結果が不明な場合に `UNKNOWN` を返します。active が false の場合、ハンドルは無効です。以前のコミット結果は示しません。
+
+## 詳細ロールバックと統計
+
+詳細ロールバックの `execution` は 0（即時）、1（即時に試行し失敗項目を延期）、2（次回起動時）です。`conflict` は 0（変更済みなら失敗）、1（最新を上書き）です。HTTP では詳細用エンドポイント、TCP ではシーケンスの後にオプション 2 バイト、gRPC では詳細用メソッドを使います。バイナリの結果は `[operation_id:16][count:u32le]` で始まり、項目ごとに `[status:u8][key_len:u32le][message_len:u32le][key][message]` が続きます。項目の 0～3 は適用、延期、競合、永続的な失敗です。
+
+Standalone の JSON 統計は、HTTP の `/v1/stats?format=json`、TCP の `STATS_JSON`、gRPC の `Stats` に `include_standalone_json=true` を指定して取得します。従来のコンパクトな統計形式も利用できます。
+
+## Cluster のルーティングエラー
+
+HTTP はルーティングの JSON を返します。ルーティングの競合は 409、ターゲットなしや転送不能は 503、転送ペイロード上限は 413、結果不明は 500 です。TCP はフレームエラーとして扱わず、同じ JSON を持つ `ROUTING_ERROR` を返します。gRPC は `FAILED_PRECONDITION`、結果不明の場合は `UNKNOWN` のエラー詳細に JSON を入れます。ターゲットのヒントをどう使うかはクライアントが判断します。変更操作を再試行する前に [Cluster アーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/cluster/#ルーティングと再試行の境界) を参照してください。
 
 ## 制限値とチューニング
 
@@ -189,7 +227,7 @@ gRPC はビルド構成に依存します。Protobuf/gRPC サポートがない�
 | `api.tcpAcceptQueueTimeoutMs` | TCP | 待ちすぎたキュー内ソケットを落とします。`0` でタイムアウトを無効化します。 |
 | `api.tcpPipelineBatchLimit` | TCP | パイプライン化されたリクエストをまとめて処理する上限です。 |
 | `api.tcpMaxBatchItems` | TCP バッチエンドポイント | 大きすぎるバッチペイロードを拒否します。 |
-| `api.tcpMaxPendingResponseBytes` | TCP/gRPC | バックプレッシャー制限です。gRPC の送受信メッセージサイズにも使われます。 |
+| `api.tcpMaxPendingResponseBytes` | TCP | 保留中の応答に適用するバックプレッシャー上限。 |
 | `api.tcpReadTimeoutMs` | TCP | アイドル状態または部分フレーム読み取りのタイムアウトです。`0` で無効化します。 |
 | `api.tcpWriteTimeoutMs` | TCP | レスポンス書き込みのタイムアウトです。`0` で無効化します。 |
 

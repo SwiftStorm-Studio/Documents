@@ -31,10 +31,10 @@ auto db = akkaradb::AkkaraDB::open(std::move(options));
 |---|---|
 | `ULTRA_FAST` | WAL、SST、Blob、Manifest、VersionLog を無効化し、close 時の強制 flush / sync も無効にし、大きい MemTable しきい値を使います。 |
 | `FAST` | WAL は非同期 sync、VersionLog は無効、SST read promotion は有効、MemTable しきい値は大きめです。 |
-| `NORMAL` | 通常のコンポーネント構成と非同期 WAL 同期を使います。 |
+| `NORMAL` | 通常のコンポーネント構成と非同期 WAL 同期を使います。VersionLog はオプトインです。 |
 | `DURABLE` | sync WAL を使い、VersionLog を有効にします。 |
 
-StartupMode はプリセットとして扱います。本番で依存する挙動は、`Options::overrides` で明示しておく方が読みやすくなります。
+StartupMode はプリセットです。WAL の同期方式とエンジンの書き込み応答保証は別の設定です。クラスタや明示的な耐久性設定を含めて構成するには、`engine::AkkEngineOptions` でエンジンを開き、`AkkaraDB::fromEngine()` に渡します。null でないエンジンの所有権が移ります。
 
 ## テーブル
 
@@ -65,4 +65,4 @@ auto stats = engine.stats();
 db->close();
 ```
 
-オブジェクトはコピー不可 / ムーブ不可です。データベースディレクトリごとに 1 つの owner を持ち、ストレージへのアクセスが必要なサービスにはテーブルや参照を渡す形にします。
+所有オブジェクトはコピー・ムーブできません。テーブル、ビュー、イテレータの利用と実行中の操作が終わるまで、所有オブジェクトとエンジンを保持してください。`close()` の後はそれらからストレージへアクセスできません。

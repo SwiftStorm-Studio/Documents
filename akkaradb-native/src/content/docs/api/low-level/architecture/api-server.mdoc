@@ -18,7 +18,7 @@ The server lifetime follows the engine lifetime. It starts during `AkkEngine::op
 | Backend | Role |
 |---|---|
 | HTTP | Human-friendly smoke tests, scripts, and simple service boundaries. |
-| TCP | Compact AK5 binary protocol for high-throughput clients. |
+| TCP | Compact AK1 binary protocol, version 1. |
 | gRPC | Typed RPC surface when Protobuf/gRPC support is available. |
 
 Each transport maps requests to the same underlying `AkkEngine` operations. The API server does not add schema awareness: keys and values remain raw bytes.
@@ -34,7 +34,7 @@ HTTP response bodies use little-endian binary encoding unless the endpoint expli
 | `/v1/scan` | `[count:u32le][truncated:u8]{row}*`. |
 | `/v1/history` | `[count:u32le][truncated:u8]{entry}*`. |
 | `/v1/batchGet` | `[count:u32le]{[status:u8][value_len:u32le][value bytes]}*`. |
-| `/v1/stats` | Compact little-endian `EngineStats` snapshot. |
+| `/v1/stats` | Compact little-endian stats. The optional `format=json` selects standalone stats JSON. |
 
 Scan rows use:
 
@@ -77,11 +77,11 @@ HTTP streaming changes only how the server sends the result. It does not change 
 
 ## TCP Protocol
 
-The TCP transport uses AK5 binary frames. Request frames start with a 16-byte header:
+The TCP transport uses AK1 binary frames. Request frames start with a 16-byte header:
 
 ```text
-char[4] magic = "AK5Q"
-u8      version = 2
+char[4] magic = "AK1Q"
+u8      version = 1
 u8      opcode
 u32     request_id
 u16     key_len
@@ -91,7 +91,7 @@ u32     val_len
 Response frames start with a 13-byte header:
 
 ```text
-char[4] magic = "AK5S"
+char[4] magic = "AK1S"
 u8      status
 u32     request_id
 u32     val_len
@@ -133,6 +133,15 @@ The response CRC32C covers only `value bytes`.
 | `0x10` | `STATS` |
 | `0x11` | `SCAN_STREAM` |
 | `0x12` | `HISTORY_STREAM` |
+| `0x13` | `RUN_BLOB_GC` |
+| `0x14` | `PUT_HINTED` |
+| `0x15` | `REMOVE_HINTED` |
+| `0x16` | `TX_BEGIN` |
+| `0x17` | `TX_COMMIT` |
+| `0x18` | `TX_ROLLBACK` |
+| `0x19` | `TX_ACTIVE` |
+| `0x1A` | `TX_EXEC` |
+| `0x1B` | `STATS_JSON` |
 
 Status values are:
 
@@ -140,6 +149,12 @@ Status values are:
 |---:|---|
 | `0x00` | OK |
 | `0x01` | Not found |
+| `0x02` | `ROUTING_ERROR` with a JSON payload. |
+| `0x03` | `TX_NOT_FOUND` |
+| `0x04` | `TX_BUSY` |
+| `0x05` | `TX_CONFLICT` |
+| `0x06` | `TX_OUTCOME_UNKNOWN` |
+| `0x07` | `TX_UNAVAILABLE` |
 | `0xFF` | Error |
 
 `request_id` is echoed in the response. Use it to correlate responses when a client pipelines multiple requests on one connection.
@@ -154,11 +169,12 @@ Status values are:
 | `COUNT` | `startKey` | `endKey` |
 | `SCAN` | `startKey` | `[limit:u32le][endKey bytes]`, where `limit = 0` means unbounded |
 | `BATCH_PUT`, `BATCH_GET` | empty | batch payload |
-| `FORCE_SYNC`, `FORCE_FLUSH`, `STATS`, `PING` | empty | empty |
+| `PUT_HINTED`, `REMOVE_HINTED` | target key | `[fp64:u64le][miniKey:u64le]`, followed by the value for `PUT_HINTED`. |
+| `FORCE_SYNC`, `FORCE_FLUSH`, `RUN_BLOB_GC`, `STATS`, `STATS_JSON`, `PING` | empty | empty |
 
 TCP scan responses use `[count:u32le][truncated:u8]{row}*`. TCP history responses use `[count:u32le]{entry}*`; unlike HTTP history, the non-streaming TCP history payload does not include a `truncated` byte.
 
-`SCAN_STREAM` and `HISTORY_STREAM` send multiple `AK5S` responses with the same `request_id`. Each response value is one stream frame:
+`SCAN_STREAM` and `HISTORY_STREAM` send multiple `AK1S` responses with the same `request_id`. Each response value is one stream frame:
 
 ```text
 [frame_type:u8][payload_len:u32le][payload bytes]
@@ -170,11 +186,33 @@ Frame type `1` is an item. Frame type `2` is terminal and carries `[emitted_coun
 
 The gRPC transport exposes unary calls for the same engine operations, plus server-streaming calls for scans and history. The service name is `akkaradb.grpcapi.v1.AkkaraDB`.
 
-Unary calls cover `Ping`, `Put`, `Get`, `Remove`, `Exists`, `Count`, `Scan`, `GetAt`, `History`, `RollbackTo`, `RollbackKey`, `BatchPut`, `BatchGet`, `ForceSync`, `ForceFlush`, and `Stats`. Streaming calls cover `ScanStream` and `HistoryStream`.
+The schema is `akkara/akkserver/proto/akkaradb_grpc.proto`. Unary calls cover the byte key/value operations, hinted put/remove, batch, history and rollback (including detailed results), server transaction operations, synchronization, flush, Blob GC, and stats. Streaming calls include `ScanStream`, `HistoryStream`, and `ScanTransactionStream`. The engine-managed server has independent send and receive limits of 64 MiB per message.
 
 Availability is build-dependent. When Protobuf/gRPC support is not present, the gRPC backend is not available as a real server transport. gRPC maps `api.grpcPort`, `api.grpcWorkerThreads`, `api.grpcCompletionQueues`, `api.grpcMinPollers`, `api.grpcMaxPollers`, `api.grpcMaxConcurrentStreams`, `api.grpcResourceQuotaBytes`, `api.grpcMaxBatchItems`, `api.grpcMaxScanItems`, and `api.grpcMaxHistoryEntries`.
 
-When `api.transportMode == TLS`, gRPC uses `api.tls.certPath`, `api.tls.keyPath`, and `api.tls.caPath`. Client certificates are required when `api.tls.verifyPeer` is true and a CA path is configured.
+When `api.transportMode == TLS`, furnish both `api.tls.certPath` and `api.tls.keyPath` to enable secure gRPC credentials. Supplying only one fails. Supplying neither selects insecure credentials. With a certificate pair, a configured CA and `api.tls.verifyPeer = true` require a verified client certificate.
+
+## Standalone Transactions
+
+HTTP, TCP, and gRPC use the same session registry for a standalone engine. The 16-byte handle identifies one session across that engine's connections and transports. One operation at a time may acquire the handle. A streaming transaction scan holds the handle until it ends. Expiry and engine shutdown release abandoned sessions and their snapshots.
+
+| Transport | Begin and control | Data requests |
+|---|---|---|
+| HTTP | `POST /v1/transaction/begin`: empty body or byte `0` for Serializable, byte `1` for Snapshot Isolation. Send the returned handle as 32 hex digits in `X-Akkara-Transaction` for `commit`, `rollback`, or `active`. | Use the corresponding method, parameters, and body on the dedicated `/v1/transaction/*` route. |
+| TCP | `TX_BEGIN` uses an empty key and the same optional isolation byte. `TX_COMMIT`, `TX_ROLLBACK`, and `TX_ACTIVE` use an empty key and the raw 16-byte handle. | `TX_EXEC` uses the original key and `[handle:16][inner opcode:u8][original payload]`. Successful replies use the inner operation's result format. |
+| gRPC | `BeginTransaction`, `CommitTransaction`, `RollbackTransaction`, and `TransactionActive` use typed messages with the raw handle. | `ExecuteTransaction` wraps the handle and one data operation. `ScanTransactionStream` streams a transaction scan. |
+
+Transaction data calls cover get, put, remove, exists, batch get, count and scan. HTTP status 409 covers busy handles and optimistic conflicts, 410 covers an inactive handle on data/termination, 503 covers unavailable sessions, and an ambiguous commit returns 500 with `TRANSACTION_OUTCOME_UNKNOWN`. TCP has the dedicated transaction status codes above. gRPC returns `ABORTED` for optimistic conflict and `UNKNOWN` for ambiguous commit. Active status returning false indicates that the handle is inactive and gives no evidence of its former commit outcome.
+
+## Detailed Rollback And Stats
+
+Detailed rollback accepts `execution` values 0 (immediate), 1 (immediate with deferred failures), or 2 (next startup), and `conflict` values 0 (fail if changed) or 1 (overwrite latest). Use the detailed HTTP endpoints, append the two option bytes after the TCP sequence, or call the detailed gRPC methods. The binary result starts with `[operation_id:16][count:u32le]`, followed by `[status:u8][key_len:u32le][message_len:u32le][key][message]` per item. Item states 0 through 3 mean applied, deferred, conflict, and permanent failure.
+
+Use HTTP `/v1/stats?format=json`, TCP `STATS_JSON`, or gRPC `Stats` with `include_standalone_json=true` for the standalone JSON view. Existing compact stats encodings remain available.
+
+## Cluster Routing Errors
+
+HTTP returns the routing JSON with 409 for routing conflicts, 503 for no target or forwarding unavailable, 413 for the forwarding payload limit, and 500 for ambiguous outcome. TCP returns `ROUTING_ERROR` with the same JSON without treating it as a frame error. gRPC puts the JSON in error details, with `FAILED_PRECONDITION` or `UNKNOWN` when the outcome is ambiguous. The client decides how to follow a target hint. Consult [Cluster Architecture](/akkaradb-native/api/low-level/architecture/cluster/#routing-and-retry-boundaries) before retrying a mutation.
 
 ## Limits And Tuning
 
@@ -189,7 +227,7 @@ When `api.transportMode == TLS`, gRPC uses `api.tls.certPath`, `api.tls.keyPath`
 | `api.tcpAcceptQueueTimeoutMs` | TCP | Drops queued sockets that wait too long; `0` disables timeout. |
 | `api.tcpPipelineBatchLimit` | TCP | Controls how many pipelined requests are processed in a batch. |
 | `api.tcpMaxBatchItems` | TCP batch endpoints | Rejects oversized batch payloads. |
-| `api.tcpMaxPendingResponseBytes` | TCP/gRPC | Backpressure limit; also feeds gRPC send/receive message size. |
+| `api.tcpMaxPendingResponseBytes` | TCP | Pending-response/backpressure limit. |
 | `api.tcpReadTimeoutMs` | TCP | Idle or partial-frame read timeout; `0` disables timeout. |
 | `api.tcpWriteTimeoutMs` | TCP | Response write timeout; `0` disables timeout. |
 

@@ -31,10 +31,10 @@ auto db = akkaradb::AkkaraDB::open(std::move(options));
 |---|---|
 | `ULTRA_FAST` | Disables WAL, SST, Blob, Manifest, and VersionLog, disables forced flush/sync on close, and uses a large memtable threshold. |
 | `FAST` | Uses async WAL sync, disables VersionLog, promotes SST reads, and raises the memtable threshold. |
-| `NORMAL` | Uses async WAL sync with the regular component set. |
+| `NORMAL` | Uses async WAL sync with the regular component set; VersionLog is opt-in. |
 | `DURABLE` | Uses sync WAL and enables VersionLog. |
 
-Treat startup modes as presets. For stable production behavior, prefer explicit `Options::overrides` for the settings you depend on.
+Startup modes are presets. The WAL synchronization strategy and the engine's write acknowledgement guarantee are separate settings. For full engine configuration, including a cluster or explicit durability policy, construct `engine::AkkEngineOptions` and pass the resulting engine to `AkkaraDB::fromEngine()`. It takes ownership of a non-null engine.
 
 ## Tables
 
@@ -65,4 +65,4 @@ Use `db->engine()` for low-level features that do not have typed wrappers. That 
 db->close();
 ```
 
-The object is non-copyable and non-movable. Keep one owner per database directory and pass references to tables or application services that need storage access.
+The object is non-copyable and non-movable. Keep the owner and engine alive until tables, views, iterators and any active operations are finished. After `close()`, those objects must no longer access storage.

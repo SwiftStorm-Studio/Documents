@@ -21,8 +21,6 @@ struct User {
     uint32_t age;
 };
 
-AKKARADB_ENTITY(User, id, name, age);
-
 int main() {
     auto db = akkaradb::AkkaraDB::open("data/app", akkaradb::StartupMode::NORMAL);
     auto users = db->table<&User::id>("users");
@@ -42,16 +40,16 @@ int main() {
 |---|---|
 | `ULTRA_FAST` | smoke test、benchmark、短時間のローカル実験。WAL、SST、Blob、Manifest、VersionLog を無効化し、close 時の強制 flush / sync も無効にして、大きめの MemTable しきい値を使います。 |
 | `FAST` | 起動速度を優先したい場合。WAL は非同期 sync、VersionLog は無効、SST read promotion は有効、大きめの MemTable しきい値を使います。 |
-| `NORMAL` | 一般的な組み込み利用。WAL は非同期 sync で、コンポーネントは通常の default set を使います。 |
+| `NORMAL` | 一般的な組み込み利用。WAL は非同期同期で、VersionLog はオプトインです。 |
 | `DURABLE` | 起動速度や書き込み速度より耐久性を優先したい場合。WAL は sync、VersionLog は有効です。 |
 
 正確な低レベルオプションへの展開はエンジン層の責務です。明示的に制御したい場合は `AkkaraDB::Options::overrides` を使います。
 
-`AkkaraDB::Options::overrides` では、シャードごとの MemTable しきい値、VersionLog、SST コーデック、Blob コーデック、Blob しきい値、SST 読み取り昇格、Bloom filter のキーあたりビット数、L0 SST ファイル数の上限を上書きできます。`Options::api` は API サーバーのバックエンド、ポート、通信方式、TLS / PSK、HTTP、TCP、gRPC の制限値を下層のエンジンオプションに渡します。
+`AkkaraDB::Options::overrides` で MemTable、VersionLog、SST、Blob の一部の設定を上書きできます。`Options::api` はオプションの API サーバーを設定します。耐久性、クラスタ、エンジンコンポーネントを明示的に制御する場合は、詳細設定で開いた `AkkEngine` を `AkkaraDB::fromEngine()` に渡します。
 
 ## エンティティを定義する
 
-`PackedTable` は、主キーフィールドへのメンバポインタで型付けされます。
+集約型に主キーフィールドを定義し、そのメンバーポインタでテーブルを開きます。
 
 ```cpp
 struct Profile {
@@ -61,19 +59,10 @@ struct Profile {
     uint32_t age;
 };
 
-AKKARADB_ENTITY(Profile, id, email, name, age);
-
 auto profiles = db->table<&Profile::id>("profiles");
 ```
 
-`AKKARADB_ENTITY(Type, PrimaryKey, ...)` は次の情報を生成します。
-
-| 生成される情報 | 用途 |
-|---|---|
-| `RefTraits<Type>` | `Ref<Type>`、スキーマ登録、行 ID 参照が主キーを知るために使います。 |
-| クエリ用フィールド | `table.query([](auto row) { ... })` の中でフィールドを参照するために使います。 |
-
-`Ref<T>` 用の trait が不要で、クエリ用フィールドだけを登録したい場合は `AKKARADB_QUERYABLE(Type, ...)` を使います。
+メンバーポインタからエンティティ型と主キーを決めます。保存する値のレイアウトは [BinPack と互換性](/akkaradb-native/ja/api/high-level/binpack/)を参照してください。
 
 ## BinPack の対応形式
 
@@ -88,7 +77,7 @@ auto profiles = db->table<&Profile::id>("profiles");
 | `std::map<K, V>`、`std::unordered_map<K, V>` | キーと値にもアダプタが必要です。 |
 | `std::optional<T>` | 存在フラグと、値がある場合の値をエンコードします。 |
 | `std::pair<A, B>`、`std::tuple<Ts...>` | 要素ごとにエンコードします。 |
-| 集約型構造体 | trivially copyable な集約型は `memcpy` の高速経路、それ以外はフィールドごとに処理します。 |
+| 集約型構造体 | 既定のアダプターは宣言順のフィールドオフセットを記録し、フィールドごとに処理します。 |
 | `akkaradb::Ref<T>` | 参照先の行 ID をエンコードします。 |
 | `akkaradb::Immutable<T>` | 包んでいる値をエンコードし、デコード時は seal 済みの値として戻ります。 |
 
@@ -137,7 +126,7 @@ profiles.upsert(1, [](Profile& profile) {
 });
 ```
 
-テーブルはコールバックの前に `entity.*PrimaryKeyPtr = pk` を代入します。コールバックではその主キーを維持するのが基本です。主キー自体を変える場合は `updatePrimaryKey()` を使います。
+テーブルはコールバックの前に `entity.*PrimaryKeyPtr = pk` を代入し、コールバックの結果を `put()` で保存します。コールバックでは主キーを維持し、主キーを移す場合は `updatePrimaryKey()` を使います。読み取りから更新までを一体として扱う場合は呼び出し側で同期します。
 
 ## 主キーを変更する
 
@@ -174,97 +163,53 @@ auto page = profiles.scan(100ULL, 200ULL);
 
 ## インデックス
 
-インデックスはメンバポインタで登録します。
+行を書き込む前にインデックスを登録します。
 
 ```cpp
 auto byAge = profiles.index<&Profile::age>();
-auto adults = byAge.range(18, 120);
+profiles.put(Profile{1, "a@example.test", "Alice", 30});
+auto matches = byAge.find(30);
+while (matches.hasNext()) {
+    auto entry = matches.next();
+}
 ```
 
-戻り値を保持しない場合は、`indexed()` で連結できます。
+`indexed<&Field>()` でオブジェクトを変数に保持せず登録でき、`findBy<&Field>(value)` は単一フィールドのインデックスから最初の一致エンティティを取得します。`prefixIndexed<&Field>()` は対応する書き換え済みの `std::string::starts_with()` に使える文字列プレフィックス専用の構造です。
 
-```cpp
-profiles.indexed<&Profile::email>()
-        .indexed<&Profile::age>()
-        .indexed<&Profile::name>();
-```
-
-文字列 prefix search 用には、通常のフィールドインデックスとは別に `prefixIndexed<&Field>()` を登録します。string-like field 専用で、`findBy<&Field>()` には使われません。頻繁な `startsWith()` や、単純な末尾 `%` の `like("prefix%")` に使います。
-
-```cpp
-profiles.prefixIndexed<&Profile::email>();
-```
-
-`findBy<&Field>(value)` は最初に見つかったエンティティを返します。このフィールドのインデックスが登録されている必要があります。
-
-インデックスは `put()`、`remove()`、`updatePrimaryKey()` のときに更新されます。既存行に対する自動反映はないため、インデックスはそのインデックスで探したい行を書く前に登録します。
+書き込み側のハンドルでも同じ登録を使います。登録時に既存行は自動で追加されません。複合、コレクション、分散のインデックスは [PackedTable](/akkaradb-native/ja/api/high-level/packed-table/) を参照してください。
 
 ## クエリ
 
-C++ のクエリ API は、演算子オーバーロードとプロキシオブジェクトで型付きの式をコンパイル時に組み立てます。この層では、実行時ラムダ解釈や追加のソース書き換えは使いません。
+const として呼び出せる通常の C++ 述語を使います。インデックスを使う場合は対象行の書き込み前に登録します。
 
 ```cpp
-auto result = profiles
-    .query([](auto profile) {
-        return profile.email == "alice@example.test" && profile.age >= 18;
-    })
-    .toVector();
+profiles.indexed<&Profile::age>();
+auto adults = profiles.query([](const Profile& profile) {
+    return profile.age >= 18;
+}).where([](const Profile& profile) {
+    return profile.email.ends_with(".test");
+});
+
+auto firstTen = adults.limit(10).toVector();
+auto plan = adults.explain();
 ```
 
-クエリプロキシは `AKKARADB_ENTITY` または `AKKARADB_QUERYABLE` で生成されます。対応している演算子は、等価、不等価、比較、論理 `&&` / `||`、`in`、`notIn`、`startsWith`、`contains`、`like`、null 確認、ネストしたフィールド、マップからの値取得です。
-
-| メソッド | 内容 |
-|---|---|
-| `where(fn)` | 述語を論理 `AND` で追加します。 |
-| `first()` | `std::optional<Entry>` を返します。 |
-| `any()` | 1 件でも一致するかを返します。 |
-| `count()` | 一致件数を数えます。 |
-| `toVector()` | 一致した項目を `std::vector` に展開します。 |
-
-クエリ結果の順序は安定した API 契約ではありません。順序が必要な場合は、実体化した結果をアプリケーション側で sort します。
-
-### インデックスを使う計画
-
-計画器は、登録済みインデックスを使える述語を探します。返す前には常に完全な式で絞り込むため、インデックスは候補集合を狭める役割です。
-
-| 述語の形 | インデックス計画 |
-|---|---|
-| `field == literal` | フィールドインデックスの等価範囲。 |
-| `field != literal` | フィールドインデックス全体をスキャンし、式で絞り込みます。 |
-| 数値の `field >/>=/</<= literal` | `bool` 以外の算術フィールドでは順序付きインデックス範囲。 |
-| `field.in(values)` | 値ごとの等価範囲。候補の主キーは重複排除されます。 |
-| `field.notIn(values)` | フィールドインデックス全体をスキャンし、式で絞り込みます。 |
-| `field.isNull()` | 空の `optional` に対応するエンコード済み値の等価範囲。 |
-| `field.isNotNull()` | フィールドインデックス全体をスキャンし、式で絞り込みます。 |
-| `startsWith` | `prefixIndexed<&Field>()` があれば prefix index の範囲。なければ通常のフィールドインデックス全体を scan し、式で絞り込みます。 |
-| `contains` | フィールドインデックス全体を scan し、式で絞り込みます。 |
-| `like("exact")` | 等価範囲。 |
-| `like("prefix%")` | 単純な prefix pattern で `prefixIndexed<&Field>()` があれば prefix index の範囲。なければ通常のフィールドインデックス全体を scan し、式で絞り込みます。 |
-| `&&` の中の述語 | 計画器が使えるインデックス側を score で選びます。 |
-| `||` の中の述語 | 両辺ともインデックス化できる場合、複数のインデックス範囲を結合し、候補主キーを重複除去します。片側でもインデックス化できない場合はテーブル走査へフォールバックします。 |
-| ネストしたフィールド、map からの値取得 | 正しく評価されますが、それ単体では現在 index 起点にはなりません。 |
-
-プランナーの優先順位、リテラル変換、`like()` のワイルドカード、クエリラムダ式の境界は [Query](/akkaradb-native/ja/api/high-level/query/) を参照します。
+ビューは遅延評価し、走査ごとに読み取り時点を取得します。`orderBy()` などで順序を指定しなければ、テーブルビューはエンコードされた主キー順に返します。通常ビルドではエンティティをデコードして評価し、オプションの Clang プラグインでは、一部の述語やセレクターを必要な BinPack フィールドだけ読む C++ 評価器に書き換えられます。パイプライン、計画の診断、分散実行は[クエリ](/akkaradb-native/ja/api/high-level/query/)を参照してください。
 
 ## optional / nested / map フィールド
 
-クエリプロキシは optional field、nested struct field、map lookup を扱えます。
+optional、入れ子、マップのフィールドには標準の C++ 操作を使います。次は該当するメンバーを持つ行の例です。
 
 ```cpp
-auto unnamed = users.query([](auto user) {
-    return user.nickname.isNull();
-});
-
-auto tokyo = users.query([](auto user) {
-    return user.address.template field<&Address::city>() == "Tokyo";
-});
-
-auto gold = users.query([](auto user) {
-    return user.tags.get("tier") == std::optional<std::string>{"gold"};
+auto matches = users.query([](const auto& user) {
+    const auto tier = user.tags.find("tier");
+    return !user.nickname.has_value() &&
+           user.address.city == "Tokyo" &&
+           tier != user.tags.end() && tier->second == "gold";
 });
 ```
 
-ネストしたフィールドは依存名のテンプレート呼び出しになるため、`template field<&Nested::field>()` と書きます。
+通常のデコード済み経路で上記の操作を評価できます。書き換えビルドで部分読み取りを使えるかは、フィールドのレイアウトと認識できる操作によります。インデックスには対応する境界と、登録済みでカバレッジを確認できる索引が必要です。
 
 ## 変更不可フィールド
 
@@ -277,7 +222,7 @@ struct Account {
 };
 ```
 
-`put()` は読み込み後または書き込み後に immutable field を seal します。seal 済みのフィールドを後から変更しようとすると例外になります。主キーフィールドには `Immutable<T>` を使えません。
+既存行の置換で保存済みの値を変えると例外になります。読み出した行のフィールドは seal 済みです。主キーフィールドには `Immutable<T>` を使えません。
 
 ## 更新フック
 
@@ -293,88 +238,38 @@ profiles.onUpdate<&Profile::email>([](const Profile& oldValue, Profile& newValue
 
 ## 参照
 
-`Ref<T>` は、主キー、行 ID、読み込み済み値のいずれかを持ち、テーブル接続情報が取り付けられると遅延解決できます。
-
-```cpp
-struct Author {
-    uint64_t id;
-    std::string name;
-};
-
-struct Post {
-    uint64_t id;
-    akkaradb::Ref<Author> author;
-    std::string title;
-};
-
-AKKARADB_ENTITY(Author, id, name);
-AKKARADB_ENTITY(Post, id, author, title);
-
-authors.put({1, "Alice"});
-posts.put({100, akkaradb::ref<Author>(1), "Hello"});
-
-auto post = posts.get(100);
-auto name = post->author->name;
-```
-
-`Ref<T>` をエンティティから作った場合、その参照先エンティティは dirty と見なされます。`PackedTable::put()` は owner エンティティを書く前に、dirty な参照先を保存します。
+参照先型の定義後に `AKKARADB_REF_ENTITY(Author, id)` を宣言し、`posts.bindRef<&Post::author>(authors)` またはスキーマで `Ref<Author>` フィールドを結び付けます。保存済みの ref は参照先の安定した行 ID から現在の主キーを解決します。型定義、結び付け、遅延読み取りの例は[参照と JOIN](/akkaradb-native/ja/api/high-level/refs-joins/)を参照してください。
 
 ## 結合
 
-結合は、スキャンと検索の上にある型付きビューです。
+同じエンジンにある 2 個のテーブルを、C++ 述語や等値条件で結合できます。次は投稿が通常の `authorId` フィールドを持つ例です。
 
 ```cpp
-auto joined = posts
-    .join<&Post::author>(authors)
+auto joined = posts.joinOn<&Post::authorId, &Author::id>(authors)
     .where([](const Post& post, const Author& author) {
-        return author.name == "Alice";
+        return !post.title.empty() && author.name == "Alice";
     })
     .toVector();
 ```
 
-通常フィールドで結合する場合は、左右のメンバポインタを指定します。
-
-```cpp
-auto joined = posts.join<&Post::authorId, &Author::id>(authors).toVector();
-```
-
-右側フィールドが右テーブルの主キーなら主キー検索を使います。それ以外の場合は、左側の行ごとに右テーブルをスキャンします。
+等値条件では右側の主キーや、カバレッジを確認できる二次インデックスを利用できます。外部・セミ・アンチ結合、バッファー付きアルゴリズム、スナップショットの条件は[参照と JOIN](/akkaradb-native/ja/api/high-level/refs-joins/)を参照してください。
 
 ## スキーマと外部キー
 
-`AkkaraDB::Schema` は型付きテーブルを登録し、hook ベースの外部キー動作を設定します。
+この設定では、`Author` と `Post` の両方に参照の型情報を宣言します。次のスキーマは参照先の存在を確認し、著者を削除すると参照元の投稿も削除します。
 
 ```cpp
 auto schema = db->schema()
     .table<&Author::id>("authors")
     .table<&Post::id>("posts")
-    .foreignKey<&Post::author>({akkaradb::OnDelete::Cascade}, {akkaradb::OnUpdate::Cascade})
+    .foreignKey<&Post::author>({akkaradb::OnDelete::Cascade})
     .open();
 
 auto& authors = schema.table<Author>();
 auto& posts = schema.table<Post>();
 ```
 
-通常フィールドの関連では、参照元フィールドと参照先フィールドを指定します。
-
-```cpp
-schema.foreignKey<&PlainPost::authorId, &Author::id>(
-    {akkaradb::OnDelete::Restrict},
-    {akkaradb::OnUpdate::Cascade}
-);
-```
-
-### 外部キー動作
-
-| 動作 | 削除時 | 主キー更新時 |
-|---|---|---|
-| `Restrict` | 参照されている参照先の削除を拒否します。 | 参照されている参照先キーの移動を拒否します。 |
-| `Cascade` | 参照先を参照する参照元行を削除します。 | 参照元フィールドを新しい参照先キーに書き換えます。 |
-| `SetNull` | null 許容の参照元フィールドを `std::nullopt` にします。 | null 許容の参照元フィールドを `std::nullopt` にします。 |
-
-削除用に 1 つ、更新用に 1 つだけ動作を選べます。`SetNull` には null 許容の参照元フィールドが必要です。外部キーは専用の制約サブシステムではなく、テーブルフックとスキャンで実装されています。
-
-参照先フィールドが参照先テーブルの主キーではない場合、`foreignKey<FieldPtr, TargetFieldPtr>()` は参照先フィールドのインデックスを登録し、存在確認にインデックス検索を使います。削除 / 更新時の動作では、それでも参照元行を見つけるために参照元テーブルをスキャンします。`Ref<T>` フィールドでは削除時の動作は参照先主キー前提で、更新時の動作は行 ID が安定しているため実質的に省略されます。
+通常フィールドの関連には `foreignKey<&Source::field, &Target::field>()` を使います。optional フィールド、アクションの例、一貫性の境界は[スキーマと外部キー](/akkaradb-native/ja/api/high-level/schema/)を参照してください。
 
 ## 低レベル API との関係
 
@@ -399,7 +294,7 @@ Native 高レベル API の型付きデータは、低レベル API と同じエ
 ## 実装時の目安
 
 1. 安定した主キーフィールドを持つ通常の構造体を定義する。
-2. `AKKARADB_ENTITY` で保存対象フィールドを列挙する。
+2. 参照やスキーマ外部キーで使う型に `AKKARADB_REF_ENTITY(Type, PrimaryKey)` を宣言する。
 3. `AkkaraDB::open()` でデータベースを開く。
 4. テーブルを開いた直後にインデックスを登録する。
 5. 型付き絞り込みには `query()`、インデックス付き等価検索には `findBy()` を使う。

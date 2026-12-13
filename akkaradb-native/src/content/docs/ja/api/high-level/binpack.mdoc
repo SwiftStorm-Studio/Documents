@@ -10,7 +10,7 @@ description: 高レベルテーブルが対応する値の形と、ストレー�
 | 形 | 補足 |
 |---|---|
 | `bool` | 1 byte でエンコードします。 |
-| signed / unsigned integer | 固定幅でエンコードします。primary key と index では、必要に応じて順序を保つエンコードを使います。 |
+| 符号付き・符号なし整数 | 組み込みの固定幅整数値はリトルエンディアンです。主キーやインデックスには別の順序保持エンコードを使います。 |
 | `float`, `double` | 固定幅でエンコードします。index values は順序を保つ浮動小数点 byte 列を使います。 |
 | `enum` | underlying integer type でエンコードします。 |
 | `std::string` | 長さ付き byte 列。 |
@@ -20,7 +20,7 @@ description: 高レベルテーブルが対応する値の形と、ストレー�
 | `std::map<K, V>`, `std::unordered_map<K, V>` | key と value の型が対応している必要があります。 |
 | `std::optional<T>` | 値の有無を表す byte と、値がある場合のエンコード済み値。 |
 | `std::pair<A, B>`, `std::tuple<Ts...>` | 要素ごとにエンコードします。 |
-| aggregate struct | trivially copyable な aggregate は memcpy fast path、それ以外は Boost.PFR のフィールド宣言順。 |
+| 集約型 | 既定のアダプターはオフセットテーブルを使い、Boost.PFR の宣言順にフィールドをエンコードします。 |
 | `akkaradb::Ref<T>` | 参照先 row id をエンコードします。 |
 | `akkaradb::Immutable<T>` | 内側の値をエンコードし、復号時に封印済みの値として返します。 |
 
@@ -40,13 +40,13 @@ description: 高レベルテーブルが対応する値の形と、ストレー�
 - primary key の型変更
 - aggregate のフィールド順序変更
 - フィールド型の変更
-- 既存 aggregate からのフィールド削除
+- 既存の集約型へのフィールド追加や削除
 - `Ref<T>` target の primary-key model 変更
 - foreign-key action で使う optional / null の意味変更
 
 ### 集約型のレイアウト
 
-non-trivial な aggregate struct では、Boost.PFR が宣言順にフィールドを辿ります。
+既定の集約型アダプターは、`AKO1` マーカー、ペイロード長、各フィールドの検証付きオフセットをフィールドデータの前に格納します。フィールド順は Boost.PFR の宣言順です。対応するネイティブクエリはこの情報を使って、エンティティ全体を生成せずに必要なフィールドを読めます。カスタムアダプターでは、互換性のあるレイアウト機能を宣言した場合に部分読み取りが可能です。
 
 ```cpp
 struct UserV1 {
@@ -56,7 +56,7 @@ struct UserV1 {
 };
 ```
 
-途中にフィールドを追加すると、それ以降のバイトレイアウトが変わります。永続化済みデータでは、明示的なバージョン管理か管理された書き換えを使ってください。
+フィールドの追加、削除、並べ替えは期待するレイアウトを変えます。末尾への追加も同様です。永続化済みデータでは、明示的なバージョン管理か管理された書き換えを使ってください。
 
 ### インデックスのエンコード
 

@@ -1,73 +1,73 @@
 ---
 title: Schema And Foreign Keys
-description: Registering tables, binding refs, and installing hook-based foreign-key actions.
+description: Typed table registration, reference binding, and the actions performed by foreign-key hooks.
 ---
 
-`AkkaraDB::Schema` groups typed tables and installs referential behavior. It is a high-level coordination helper, not a native constraint engine.
+`AkkaraDB::Schema` owns registered table handles and binds references between them. It uses the C++ entity type to look up a table. Use distinct entity types for tables that need distinct bindings.
 
 ## Register Tables
 
 ```cpp
+struct Author {
+    uint64_t id;
+    std::string name;
+};
+AKKARADB_REF_ENTITY(Author, id);
+
+struct Post {
+    uint64_t id;
+    akkaradb::Ref<Author> author;
+    std::string title;
+};
+AKKARADB_REF_ENTITY(Post, id);
+
 auto schema = db->schema()
     .table<&Author::id>("authors")
     .table<&Post::id>("posts")
+    .foreignKey<&Post::author>({akkaradb::OnDelete::Cascade})
     .open();
 
 auto& authors = schema.table<Author>();
 auto& posts = schema.table<Post>();
 ```
 
-The schema stores table holders by C++ entity type. It also provides ref bindings so `Ref<T>` fields can resolve across registered tables.
+Declare `AKKARADB_REF_ENTITY(Type, PrimaryKey)` at namespace scope for types used with `table<Entity>()` or schema foreign keys. Register both tables before declaring a foreign key. Keep the schema and database alive while using the returned table references.
 
 ## Ref Foreign Key
 
-```cpp
-auto schema = db->schema()
-    .table<&Author::id>("authors")
-    .table<&Post::id>("posts")
-    .foreignKey<&Post::author>({akkaradb::OnDelete::Cascade}, {akkaradb::OnUpdate::Cascade})
-    .open();
-```
-
-`foreignKey<&Post::author>()` requires the field to be `akkaradb::Ref<T>`. The target table must be registered in the same schema.
+The one-member `foreignKey<&Post::author>()` form uses the target's primary key. The hook validates the target through its stable row ID. The persisted `Ref<T>` continues to resolve after a target primary-key move, so update cascade or restrict does not rewrite or block that move. A bare `Ref<T>` field does not support `SetNull`.
 
 ## Plain Field Foreign Key
 
+For a scalar field or an optional scalar field, supply both members:
+
 ```cpp
-schema.foreignKey<&PlainPost::authorId, &Author::id>(
-    {akkaradb::OnDelete::Restrict},
-    {akkaradb::OnUpdate::Cascade}
-);
+struct PlainPost {
+    uint64_t id;
+    std::optional<uint64_t> authorId;
+};
+AKKARADB_REF_ENTITY(PlainPost, id);
+
+auto plain = db->schema()
+    .table<&Author::id>("authors")
+    .table<&PlainPost::id>("plain_posts")
+    .foreignKey<&PlainPost::authorId, &Author::id>(
+        {akkaradb::OnDelete::SetNull}, {akkaradb::OnUpdate::Cascade})
+    .open();
 ```
 
-The source field and target field must be comparable. The target field cannot be a `Ref<T>`. If the target field is not the target primary key, the target table registers an index for existence checks.
+A non-null source value must compare to the target field. For non-primary target fields, the schema registers a target-side index for existence checks. Register before populating the target rows that should be visible to indexed validation.
 
 ## Actions
 
-| Action | Delete | Primary-key update |
+| Action | Delete | Referenced field update on a plain foreign key |
 |---|---|---|
-| `Restrict` | Rejects deleting a referenced target. | Rejects moving a referenced target key. |
-| `Cascade` | Removes source rows that reference the target. | Rewrites source fields to the new target key. |
-| `SetNull` | Sets nullable source fields to `std::nullopt`. | Sets nullable source fields to `std::nullopt`. |
+| `Restrict` | Rejects a delete when a source row points at the target. | Rejects changing a value used by a source row. |
+| `Cascade` | Deletes referencing source rows. | Updates source fields. A source primary-key change must have a free destination. |
+| `SetNull` | Clears a nullable source field. | Clears a nullable source field. |
 
-Only one delete action and one update action can be selected. `SetNull` requires `std::optional<T>`.
+Choose at most one action per operation. `SetNull` requires `std::optional<T>`. Mixed integral cascades check whether the new value fits the source type rather than silently narrowing it.
 
-## Advanced
+## Cost And Failure Boundaries
 
-### Cost And Boundaries
-
-Foreign-key validation on source `put()` checks the target. For non-primary target fields, validation can use a target-side index.
-
-Delete and update actions scan the source table to find referencing rows. This is simple and predictable, but it is not a substitute for a native indexed constraint engine.
-
-For large tables, add an explicit source-side index or maintain an application-level lookup table if foreign-key actions are on a hot path.
-
-### Failure Modes
-
-| Symptom | Likely cause |
-|---|---|
-| Target table not registered | The referenced entity was not added to the schema. |
-| `SetNull` throws | Source field is not `std::optional<T>`. |
-| Delete restricted | Source rows still reference the target. |
-| Update restricted | Source rows still reference the old target key. |
-| Missing target on source put | The source row points to a target that does not exist. |
+Delete and update actions scan the source table for references. The existence check and the action scan serve different roles, even when an index is used for validation. Hook actions can perform multiple writes and are outside a general multi-row atomicity guarantee. Keep writes that enforce a relation on handles configured through the schema or the appropriate typed hooks. Raw engine writes bypass those hooks.

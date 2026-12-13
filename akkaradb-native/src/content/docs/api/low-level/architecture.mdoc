@@ -10,8 +10,10 @@ Use this page as the entry point for low-level architecture details. Component o
 | Component | Architecture focus |
 |---|---|
 | [AkkEngine](/akkaradb-native/api/low-level/architecture/akkengine/) | Write path, read path, storage components, lifetimes, and durability boundaries. |
+| [WAL](/akkaradb-native/api/low-level/architecture/wal/) | Write acknowledgement, sync, replay, checkpoints, and pruning. |
 | [SST](/akkaradb-native/api/low-level/architecture/sst/) | Sorted-table files, lookup and scan paths, flush, compaction, recovery, and Manifest boundaries. |
 | [Manifest](/akkaradb-native/api/low-level/architecture/manifest/) | Append-only lifecycle metadata, SST state, checkpoints, Blob references, cluster breadcrumbs, and recovery. |
+| [Blob](/akkaradb-native/api/low-level/architecture/blob/) | External payload storage, references, read pins, and cleanup. |
 | [API Server](/akkaradb-native/api/low-level/architecture/api-server/) | Transport backends, framing, request limits, and server lifecycle. |
 | [Cluster](/akkaradb-native/api/low-level/architecture/cluster/) | Runtime roles, routing, replication frames, ACK behavior, and operational boundaries. |
 | [VersionLog](/akkaradb-native/api/low-level/architecture/version-log/) | History storage, segment indexes, recovery, retention, and Blob interaction. |
@@ -19,6 +21,8 @@ Use this page as the entry point for low-level architecture details. Component o
 ## Reading Order
 
 Start with [AkkEngine Architecture](/akkaradb-native/api/low-level/architecture/akkengine/) when you want the storage path: WAL, MemTable, SST, Blob, VersionLog, and snapshots.
+
+Read [WAL](/akkaradb-native/api/low-level/architecture/wal/) for crash recovery, or [Blob](/akkaradb-native/api/low-level/architecture/blob/) for the lifetime of values stored outside ordinary rows.
 
 Read [SST Architecture](/akkaradb-native/api/low-level/architecture/sst/) when you need the persistent sorted-table layout, flush and compaction behavior, or the boundary between current-state SST data and VersionLog history.
 

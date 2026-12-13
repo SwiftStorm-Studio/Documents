@@ -3,32 +3,19 @@ title: AkkaraDB Native
 description: Native C++ documentation for the AkkaraDB storage engine and typed table API.
 ---
 
-AkkaraDB Native is the C++ storage engine layer of AkkaraDB.
+AkkaraDB Native is an embedded C++ database. It provides a byte-oriented storage engine, typed tables backed by BinPack, and optional networking for remote clients or replicated nodes.
 
-AkkaraDB is an embedded database for applications that need low-latency local storage with WAL-backed durability, LSM-based persistence, and typed C++ access.
+| Goal | Start here |
+|---|---|
+| Store C++ structs | [Getting started](/akkaradb-native/getting-started/) and the [high-level API](/akkaradb-native/api/high-level/) |
+| Control keys and values as byte sequences | [AkkEngine usage](/akkaradb-native/api/low-level/akkengine/usage/) and [options](/akkaradb-native/api/low-level/options/) |
+| Build a library, SDK, or JNI bridge | [Build and install](/akkaradb-native/build-and-install/) and [Kotlin/JVM integration](/akkaradb-native/jvm/) |
+| Expose a database to another process | [API server](/akkaradb-native/api/low-level/api-server/) |
+| Replicate or partition data across nodes | [Cluster](/akkaradb-native/api/low-level/cluster/) |
+| Understand persistence and recovery | [Low-level architecture](/akkaradb-native/api/low-level/architecture/) |
 
-The Native layer is where the storage engine, table API, and server-facing byte interfaces are implemented.
+The engine can run in memory or persist current state through WAL, MemTable, SST, and Manifest. History and rollback use the optional VersionLog. Check the selected [durability settings](/akkaradb-native/api/low-level/options/) before relying on a write acknowledgement across a crash.
 
-## Choose An API
-
-AkkaraDB Native has two API layers. Pick the layer that matches the shape of your application before diving into details.
-
-- Use `AkkEngine` when your code already works with byte buffers, custom key layouts, JNI/server/protocol boundaries, or storage-engine tests.
-- Use `AkkaraDB` and `PackedTable` when your code works with C++ entities and you want table-scoped keys, serialization, indexes, and query helpers handled for you.
-
-[Read the Low-Level API guide](/akkaradb-native/api/low-level/)
-
-## Documentation Map
-
-| Area | Status | Notes |
-|---|---:|---|
-| Low-Level API | Available | Direct `AkkEngine` usage, options, scans, history, batching, and lifecycle |
-| High-Level API | Planned | `AkkaraDB`, `PackedTable`, indexes, query helpers, joins, and schema |
-| Architecture | Planned | WAL, MemTable, SST, Blob, Manifest, VersionLog, and API server layers |
-| Benchmarks | Planned | Native benchmark results and environment notes |
-
-## 日本語版
-
-日本語版はこちらです。
+Typed C++ queries can use ordinary lambdas. The experimental Clang rewriter can extract index bounds and lower supported expressions to operate directly on BinPack fields. [Query](/akkaradb-native/api/high-level/query/) describes the plans and their limits.
 
 [日本語の概要を読む](/akkaradb-native/ja/)

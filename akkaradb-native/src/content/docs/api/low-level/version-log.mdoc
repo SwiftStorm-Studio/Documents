@@ -11,13 +11,13 @@ Enable it when you need point-in-time reads, audit-style per-key history, or rol
 
 | Capability | Contract |
 |---|---|
-| Per-key history | Every committed mutation can be inspected as a `VersionEntry`. |
-| Point-in-time read | `getAt(key, seq)` resolves the visible value at or before an engine sequence. |
+| Per-key history | The `history()` generator yields retained visible mutations as `VersionEntry` values. |
+| Point-in-time read | `getAt(key, seq)` resolves a retained value at or before a sequence. Cluster also exposes stream-qualified `Revision`. |
 | Rollback | `rollbackKey()` and `rollbackTo()` restore state by appending new mutations; old history is not rewritten. |
 | Compression | Values can be stored with opt-in Zstd compression while public reads return decompressed bytes. |
 | Segmentation | History can rotate into `.akvlog` segments with derived `.akvidx` sidecars. |
 | Retention | Closed segments can be pruned by age or sequence while synthetic base entries preserve the retained boundary state. |
-| Parallel write lanes | `PARALLEL` admission can persist history through independently locked lane segments. |
+| Parallel write lanes | `PARALLEL` admission can persist history through lane-owned segment files and workers. |
 | Diagnostics | Stats expose recovery, sidecar, retention, and parallel queue signals. |
 
 ## Read By Goal

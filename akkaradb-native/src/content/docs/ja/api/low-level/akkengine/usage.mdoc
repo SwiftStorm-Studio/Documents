@@ -88,6 +88,8 @@ auto db = engine::AkkEngine::open(std::move(opts));
 | `paths.sstDir` | `<dataDir>/sstable` |
 | `paths.manifestPath` | `<dataDir>/manifest.akmf` |
 | `paths.versionLogPath` | `<dataDir>/history.akvlog` |
+| `paths.transactionDir` | `<dataDir>/transactions` |
+| `paths.rollbackJournalPath` | `<dataDir>/rollback-journal.akrb` |
 | `paths.clusterConfigPath` | `<dataDir>/cluster.akcc` |
 | `paths.nodeIdPath` | `<dataDir>/node.id` |
 
@@ -95,7 +97,9 @@ auto db = engine::AkkEngine::open(std::move(opts));
 engine::AkkEngineOptions opts;
 opts.paths.dataDir = "data/akkaradb";
 
-opts.wal.syncMode = engine::wal::WalSyncMode::ASYNC;
+opts.wal.execution = engine::wal::WalExecutionMode::ASYNC;
+opts.wal.syncPolicy = engine::wal::WalSyncPolicy::ON_SYNC_ACK;
+opts.runtime.writeDurability = engine::AkkEngineOptions::WriteDurabilityMode::SYNCED;
 opts.blob.thresholdBytes = 32ULL * 1024ULL;
 opts.runtime.sstPromoteReads = true;
 
@@ -103,7 +107,7 @@ auto db = engine::AkkEngine::open(std::move(opts));
 
 ```
 
-WAL のデフォルト同期モードは `SYNC`（強固な永続化）です。`ASYNC` を指定すると、バックグラウンドでのフラッシュ処理により書き込みスループットを最大化できます。`OFF` は WAL 自体を出力しないため、一時データのキャッシュ用途や、厳密に制御されたベンチマーク測定環境以外での使用は避けてください。
+この例では WAL をワーカースレッドでまとめて書き込み、同期が完了した時点で `put()` が返ります。既定の構成では WAL への書き込みと同期は呼び出しスレッドで実行します。復旧時の境界や世代の扱いは [WAL のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/wal/) を参照してください。
 
 MemTable、SST、Blob、バージョン履歴、API サーバー、クラスタ関連を含む設定項目の全体像は、[低レベル API の設定オプション](/akkaradb-native/ja/api/low-level/options/) に分けています。
 
@@ -146,36 +150,38 @@ if (db->getInto(bytes("user:1"), out)) {
 
 ## バッチ処理
 
-一括書き込み（バルクインサート）を行うには、`AkkEngine::BatchPutEntry` の配列を使用します。各エントリは生のバイト列への span を保持するため、バッチ処理の呼び出しが完了するまで入力バッファが存続している必要があります。
-
-```cpp
-std::array<engine::AkkEngine::BatchPutEntry, 3> entries{{
-    {bytes("user:1"), bytes("Alice")},
-    {bytes("user:2"), bytes("Bob")},
-    {bytes("user:3"), bytes("Carol")},
-}};
-
-db->putBatch(entries);
-
-```
-
-バッチ読み取り（マルチゲット）は、キーを表す span の配列を受け取り、それぞれのキーに対応する検索結果をまとめて返します。
+`getBatch()` は、入力キーと同じ順序で結果を返します。スタンドアロンでは 1 回の呼び出しで可視スナップショットを 1 つ取得し、すべてのキーに使います。`getBatchInto()` は再利用できる出力バッファを使い、見つからなかったキーの出力値を空にします。
 
 ```cpp
 std::array<std::span<const uint8_t>, 3> keys{
-    bytes("user:1"),
-    bytes("user:2"),
-    bytes("user:404"),
+    bytes("user:1"), bytes("user:2"), bytes("user:404"),
 };
+std::vector<engine::AkkEngine::BatchGetResult> results;
+db->getBatchInto(keys, results);
+```
 
-auto results = db->getBatch(keys);
-for (const auto& result : results) {
-    if (result.found) {
-        const std::string value = text(result.value);
+呼び出し中は入力キーを有効に保ち、`results` と同じ領域を指すキーを渡さないでください。例外時は結果が途中まで更新されている場合があります。
+
+### トランザクションで読み書きする
+
+複数キーをアトミックに変更する場合は、Native C++ API の `begin()` を使います。既定の分離レベルは Serializable です。`begin({engine::TransactionIsolation::SNAPSHOT_ISOLATION})` を指定すると Snapshot Isolation になります。
+
+```cpp
+{
+    auto tx = db->begin();
+    if (auto existing = tx.get(bytes("user:1"))) {
+        tx.put(bytes("user:3"), *existing);
+        tx.remove(bytes("user:1"));
+        tx.end();
+    } else {
+        tx.rollback();
     }
 }
-
 ```
+
+スタンドアロンのトランザクションは、開始時のスナップショットと自分がステージした変更を読み取ります。どちらの分離レベルでも、ステージしたキーの競合を検証します。Serializable は単一キーの読み取りや範囲条件も検証し、範囲内への新規挿入も検出します。`TransactionConflict` が発生した場合は新しいセッションで再試行できます。`TransactionOutcomeUnknown` が発生した場合は、エンジンを閉じて開き直し、復旧後に結果を確認します。
+
+セッションはムーブ専用で、同時に 1 つのスレッドから使います。スタンドアロンのトランザクションスキャンは `end()` や `rollback()` の後も取得済みの読み取りビューを保持できます。エンジンを閉じる前にセッションとカーソルを終了してください。[トランザクションの設定](/akkaradb-native/ja/api/low-level/options/) と [クラスタでの要件](/akkaradb-native/ja/api/low-level/cluster/usage/) も参照してください。
 
 ## キーの設計（キーレイアウト）
 
@@ -281,80 +287,41 @@ if (db->getIntoArena(bytes("user:1"), arena, value)) {
 
 ## フラッシュ、永続化同期、クローズ
 
-エンジンは、明示的にリソースのクリーンアップと終了処理を行うことができます。
-
 ```cpp
 db->forceFlush();
 db->forceSync();
 db->close();
-
 ```
 
-`forceFlush()` は MemTable の全内容を強制的に SST（Sorted String Table）へ書き出します。`forceSync()` は WAL（Write-Ahead Log）やマニフェスト、バージョン履歴などの未同期な永続状態をディスクに完全にフラッシュ（fsync）します。`close()` はエンジンを安全にシャットダウンする API で、複数回呼び出しても安全です。シャットダウン時の挙動は設定オプションの `runtime.forceFlushOnClose` および `runtime.forceSyncOnClose` に従います。
-
-単体テストやベンチマーク環境のフィクスチャ（Setup/Teardown）では、これらを明示的に呼び出すことでリソースのライフタイムを厳密に制御できます。本番環境の運用では、`forceSync()` を「一連の重要な書き込みを、次のビジネスロジックに進む前に完全に永続化したい」というトランザクション風のチェックポイント境界として活用します。
+`forceFlush()` は MemTable を SST にフラッシュし、進行中のフラッシュの完了を待ちます。`forceSync()` は有効な WAL と VersionLog の同期境界を進めます。`close()` は `runtime.forceFlushOnClose` と `runtime.forceSyncOnClose` に従います。呼び出し前にトランザクション、スキャン、履歴イテレーターを破棄してください。クローズはそれらが保持する操作の完了を待ち、クリーンアップ後に検出したエラーを報告します。
 
 ## バージョン履歴（タイムトラベルクエリ）
 
-履歴管理機能はデフォルトでは無効化されています。この機能を使用するには、エンジンをオープンする前に `components.versionLogEnabled` を明示的に有効に設定する必要があります。
-
-```cpp
-engine::AkkEngineOptions opts;
-opts.paths.dataDir = "data/history";
-opts.components.versionLogEnabled = true;
-opts.vlog.syncMode = engine::vlog::VLogSyncMode::ASYNC;
-
-auto db = engine::AkkEngine::open(std::move(opts));
-
-```
-
-このオプションを有効にすると、キーに対するすべての変更操作（Put/Remove）が内部のバージョンログに履歴として記録されます。
+履歴は既定で無効です。`components.versionLogEnabled = true` にして開くと、`history()` で保持済みの履歴を順に取り出せます。イテレーターの参照は次の要素へ進んだ時点で無効になります。必要なシーケンス番号をコピーしてからカーソルを破棄できます。
 
 ```cpp
 db->put(bytes("profile:1"), bytes("v1"));
 db->put(bytes("profile:1"), bytes("v2"));
 
-auto history = db->history(bytes("profile:1"));
-if (!history.empty()) {
-    // 最初の変更時のシーケンス番号を取得
-    const uint64_t firstSeq = history.front().seq;
-
-    // 特定のシーケンス時点の過去データをピンポイントで読み取り
-    auto oldValue = db->getAt(bytes("profile:1"), firstSeq);
-
-    // 対象キーのみを過去の特定バージョンにロールバック
-    db->rollbackKey(bytes("profile:1"), firstSeq);
+std::optional<uint64_t> firstSeq;
+{
+    auto history = db->history(bytes("profile:1"));
+    auto first = history.begin();
+    if (!(first == history.end())) {
+        firstSeq = (*first).seq;
+    }
 }
-
+if (firstSeq) {
+    auto oldValue = db->getAt(bytes("profile:1"), *firstSeq);
+    const auto rollback = db->rollbackKey(bytes("profile:1"), *firstSeq);
+}
 ```
 
-`rollbackKey()` は指定した単一のキーのみを過去の状態に巻き戻します。一方で、`rollbackTo()` はエンジン全体のデータ状態を指定したシーケンス番号時点まで一括でロールバックするため、極めて影響範囲の広い破壊的な操作となります。運用の意図が明確な保守フェーズ等でのみ慎重に使用してください。
-
-なお、バージョンログが無効な環境では、`history()` は常に空の vector を返し、`getAt()` による過去データの復元やロールバック操作は行えません。
+ロールバックは現在の先頭に復元用の変更を書き込みます。結果型とクラスタ用の識別子は [VersionLog の使い方](/akkaradb-native/ja/api/low-level/version-log/usage/) を参照してください。
 
 ## 大規模データ（Blob 値）の格納
 
-`blob.thresholdBytes` を設定することで、一定サイズ以上の大きなデータ（ペイロード）をインラインの LSM-Tree から切り離し、外部の Blob ストレージへ自動的に退避させることができます。これにより、ライトアンプリフィケーション（書き込み増幅）を抑え、キー値スキャンのパフォーマンスを高く維持できます。
-
-```cpp
-engine::AkkEngineOptions opts;
-opts.paths.dataDir = "data/blob";
-opts.blob.thresholdBytes = 8ULL * 1024ULL; // 8KB しきい値
-
-auto db = engine::AkkEngine::open(std::move(opts));
-db->put(bytes("file:1"), bytes("large payload...")); // 8KB以上なら自動でBlob化
-
-```
-
-外部に隔離され、どのキーからも参照されなくなった孤立 Blob データは、`runBlobGc()` を呼び出すことでバックグラウンドでガベージコレクション（回収）できます。
-
-```cpp
-db->runBlobGc();
-
-```
-
-> **⚠️ 重大な制約**
-> バージョン履歴（VersionLog）が有効化されている状態では、Blob GC を実行することはできません。過去の歴史バージョンが、古い Blob 領域のデータを参照している可能性があるためです。この 2 つの機能の同時併用および実行は、エンジン内部のバリデーションによって明示的に拒否（エラー）されます。
+有効な Blob ストレージでは、`blob.thresholdBytes` 以上の値を別ファイルに保存します。キーは通常どおり読み書きします。スタンドアロンの Blob GC は `runBlobGc()` で要求できます。実行には VersionLog が無効であることが必要です。保持中の履歴は以前の Blob を参照する場合があります。[Blob のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/blob/) を参照してください。
 
 ## 統計情報の取得（メトリクス）
 
@@ -399,7 +366,7 @@ if (stats.sst.enabled) {
 | オープン | `AkkEngine::open(options)` | エンジンインスタンスを新規作成、または既存のディスクデータから復旧 |
 | データの書込 | `put(key, value)` | 指定したキーで値を永続化、または既存データを上書き |
 | ヒント付書込 | `putHinted(key, value, fp64, miniKey)` | 呼び出し側でフィンガープリント等の計算を済ませているホットパス用の高速化書き込み |
-| 一括書込 | `putBatch(entries)` | 複数のキー/値ペアをアトミックに一括書き込み |
+| トランザクション | `begin(options)`、`tx.end()` | 複数キーを含む変更をコミットします |
 | データの削除 | `remove(key)` | 対象キーに削除マーカー（Tombstone）を論理書き込み |
 | ヒント付削除 | `removeHinted(key, fp64, miniKey)` | フィンガープリント計算済みの最適化された削除操作 |
 | 単一読取 | `get(key)` | キーを検索し、`std::optional<std::vector<uint8_t>>` を返却 |
@@ -425,7 +392,7 @@ if (stats.sst.enabled) {
 
 * `get()` や `getAt()` などの読取操作は、データ不在時に `std::nullopt` を返します。
 * `getInto()` や `getIntoArena()` は、データ不在時に `false` を返します。
-* 条件に合致するデータがない場合のスキャン（`scan()`）や履歴取得（`history()`）は、クラッシュせず単に空のイテレータや空の vector を返します。
+* 条件に合致するデータがない場合のスキャン（`scan()`）や履歴取得（`history()`）は、クラッシュせず単にイテレーターが要素を返しません。
 
 一方で、プログラムの不正な利用（ロジックエラー）や、ハードウェア・ストレージ層の致命的な障害は例外（Exception）としてスローされます。
 具体的には、不正な組み合わせの設定オプション、ディスクの満杯や権限不足に伴う I/O 障害、チェックサム不一致（CRCエラー）によるデータ破損の検知、すでに `close()` されたエンジンインスタンスへのアクセス、および「バージョン履歴機能が有効な状態での Blob GC」といったデータ消失リスクのある危険な操作の実行などがこれに該当します。
@@ -462,7 +429,8 @@ int main() {
     // 1. 各種オプションの設定
     engine::AkkEngineOptions opts;
     opts.paths.dataDir = "data";
-    opts.wal.syncMode = engine::wal::WalSyncMode::ASYNC;
+    opts.wal.execution = engine::wal::WalExecutionMode::ASYNC;
+    opts.wal.syncPolicy = engine::wal::WalSyncPolicy::ON_SYNC_ACK;
     opts.components.versionLogEnabled = true; // 履歴を有効化
     opts.blob.thresholdBytes = 32ULL * 1024ULL; // 32KB
 
@@ -488,9 +456,12 @@ int main() {
     }
 
     // 6. 履歴機能を利用した過去データの参照
-    auto history = db->history(bytes("user:1"));
-    if (!history.empty()) {
-        auto oldValue = db->getAt(bytes("user:1"), history.front().seq);
+    {
+        auto history = db->history(bytes("user:1"));
+        auto first = history.begin();
+        if (!(first == history.end())) {
+            auto oldValue = db->getAt(bytes("user:1"), (*first).seq);
+        }
     }
 
     // 7. 同期と安全なシャットダウン
@@ -499,10 +470,3 @@ int main() {
 }
 
 ```
-
-"""
-
-with open("low_level_api_guide.mdoc", "w", encoding="utf-8") as f:
-f.write(content)
-
-print("File generated successfully.")

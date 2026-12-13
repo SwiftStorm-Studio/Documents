@@ -1,0 +1,36 @@
+---
+title: WAL Architecture
+description: WAL execution, acknowledgement boundaries, generation metadata, and recovery.
+---
+
+The write-ahead log records recent mutations for storage recovery. [Low-Level API Options](/akkaradb-native/api/low-level/options/) explains how to configure it from `AkkEngineOptions`.
+
+## Execution and acknowledgement
+
+| Setting | Question it answers |
+|---|---|
+| `wal.execution` | Does the caller append inline, or send the record to an async shard worker? |
+| `wal.syncPolicy` | Which batches trigger a physical sync? |
+| `runtime.writeDurability` | What must complete before a write returns? |
+
+`ENQUEUED` acknowledges acceptance by the async queue. `WRITTEN` waits for a write into the OS file cache. `SYNCED` waits for synchronization to storage. Async execution can group writes and still return `SYNCED`, for example with `wal.execution = ASYNC` and `wal.syncPolicy = ON_SYNC_ACK`. `forceSync()` drains async work and syncs each shard with a prefix that still needs publication.
+
+An async I/O failure latches the first error, fails waiting/queued work, and makes later data operations report that error. `stats().wal.healthy` and `asyncFailures` stay available for diagnosis. An acknowledged `ENQUEUED` write can be lost before persistence.
+
+## File layout and shard generations
+
+| Artifact | What recovery uses |
+|---|---|
+| `*.akwal` | `AKWA` v1 segment with a 56-byte header, published byte length, and 32-byte entry headers followed by key and value bytes. CRCs protect the segment header and each entry. |
+| `wal.generations` | `AKWG1` generation map. Each entry binds a first segment ID to a shard count from 1 through 16. The map is checksummed and atomically replaced. |
+| Shard checkpoints | Durable segment prefixes for replay and pruning. |
+
+Changing the resolved shard count on reopen starts a new generation. The writer publishes the map before creating that generation's segments. Recovery walks generations, then shards and segment IDs in their physical order. Keep the generation file, checkpoints, and retained segments together in a backup. Recovery with retained segments or checkpoints requires a valid generation map.
+
+## Recovery and pruning
+
+Recovery validates the published prefix, stops at malformed or interrupted data, and replays valid records. `runtime.truncateCorruptWalOnRecovery` opts into removing the rejected tail and later segments in the affected shard. Without that option, recovery preserves the original files.
+
+When WAL corruption leaves gaps and VersionLog is enabled, startup can reconstruct missing mutations from available history. With destructive truncation enabled, `versionlog-supplement.pending` records unfinished repair work durably, allowing the next open to retry. Keep WAL recovery and VersionLog enabled while that intent is pending and include it in backups.
+
+The engine retires WAL segments only after their sequences are covered by a durable flush checkpoint. Pending MemTable generations across all shards can hold that checkpoint back. See [SST Architecture](/akkaradb-native/api/low-level/architecture/sst/) and [Manifest Architecture](/akkaradb-native/api/low-level/architecture/manifest/) for the publication order.

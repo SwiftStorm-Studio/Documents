@@ -18,7 +18,7 @@ opts.vlog.syncMode = akkaradb::engine::vlog::VLogSyncMode::BATCHED_SYNC;
 auto db = akkaradb::engine::AkkEngine::open(std::move(opts));
 ```
 
-`paths.dataDir` を指定すると、`paths.versionLogPath` は `<dataDir>/history.akvlog` から派生します。`opts.vlog.logPath` を直接指定した場合は、そのパスが優先されます。
+`paths.dataDir` を指定すると、`paths.versionLogPath` を空にした場合は `<dataDir>/history.akvlog` が使われます。別の保存場所を使う場合は `opts.paths.versionLogPath` を指定してください。
 
 ## 永続化モードを選ぶ
 
@@ -27,7 +27,7 @@ VersionLog と WAL は別コンポーネントです。最新値の経路が永�
 | モード | 挙動 | 主な用途 |
 |---|---|---|
 | `SYNC` | 各 VersionLog エントリを書き込み、永続化同期してから返ります。 | 履歴の永続性を最優先する場合。書き込みスループットは落ちます。 |
-| `ASYNC` | 読み取り可能な履歴は即時更新し、ファイルへの書き込みはバックグラウンドワーカーで行います。 | 小さな履歴永続化ウィンドウを許容してスループットを優先する場合。 |
+| `ASYNC` | ログの追記を非同期で処理します。履歴の可視性は対応する変更の反映と公開に従い、物理同期が後になる場合があります。 | 同期までの時間差を許容する場合。 |
 | `BATCHED_SYNC` | バックグラウンドワーカーでまとめ、バッチ単位で永続化同期します。 | 1 書き込み 1 同期を避けつつ、履歴の永続性も重視する場合。 |
 
 `groupN`、`groupMicros`、`groupBytes` は非同期/バッチフラッシュのまとめ条件です。`asyncMaxPendingBytes` は未処理の履歴ログバイト数を制限し、必要に応じて書き込み側にバックプレッシャーをかけます。
@@ -75,7 +75,7 @@ opts.vlog.parallelPendingLimitScope =
 
 ## キーの履歴を読む
 
-成功した書き込みごとに、対象キーの `VersionEntry` が追加されます。
+通常の書き込みは対象キーの履歴を追加します。非同期モードでは、履歴が処理待ちの時点で書き込み呼び出しが返ることがあります。
 
 ```cpp
 db->put(bytes("profile:1"), bytes("v1"));
@@ -91,7 +91,9 @@ for (const auto& entry : history) {
 }
 ```
 
-`history(key)` は、シーケンス番号順の履歴を返します。VersionLog が無効な場合、またはそのキーに履歴がない場合は、空の vector を返します。
+`history(key)` は、シーケンス番号順の履歴を返します。VersionLog が無効な場合、またはそのキーに履歴がない場合は、ジェネレーターは要素を返しません。
+
+`history()` は呼び出した時点で読み取り対象を取得し、`ArenaGenerator<VersionEntry>` で遅延列挙します。カーソルが 1 つ進むと、それまで参照していたエントリは無効になります。必要な値はコピーしてください。列挙中に読み取りエラーが発生した場合は、その時点で例外が返ります。`close()` の前にカーソルを破棄してください。
 
 ## VersionEntry を読む
 
@@ -107,55 +109,61 @@ for (const auto& entry : history) {
 
 ## 指定シーケンス時点で読む
 
-`getAt(key, seq)` は、`seq` 以下で最後に記録された履歴値を返します。
+`getAt(key, seq)` は、`seq` 以下の最後の履歴値をスタンドアロンで返します。
 
 ```cpp
 db->put(bytes("profile:1"), bytes("v1"));
-auto h1 = db->history(bytes("profile:1"));
+std::optional<uint64_t> firstSeq;
+{
+    auto history = db->history(bytes("profile:1"));
+    auto first = history.begin();
+    if (!(first == history.end())) {
+        firstSeq = (*first).seq;
+    }
+}
 
 db->put(bytes("profile:1"), bytes("v2"));
-
-auto previous = db->getAt(bytes("profile:1"), h1.front().seq);
-if (previous) {
-    // previous == "v1"
+if (firstSeq) {
+    auto previous = db->getAt(bytes("profile:1"), *firstSeq);
 }
 ```
 
-該当する履歴エントリが tombstone の場合、`getAt()` は `std::nullopt` を返します。VersionLog が無効な場合も `std::nullopt` です。
+`getAt()` は、該当する履歴がない場合、選ばれた履歴が削除レコードの場合、または VersionLog が無効な場合に `std::nullopt` を返します。クラスタでは `getAt(key, Revision{streamId, seq})` を使って対象ストリームを明示できます。`revisionStreamId(key)` で現在のストリーム ID を確認できます。
 
 ## API の挙動
 
 | API | VersionLog 無効 | キーがない、または見える値がない | close 後 |
 |---|---|---|---|
-| `history(key)` | 空の vector | 空の vector | throw |
+| `history(key)` | 空のジェネレーター | 空のジェネレーター | throw |
 | `getAt(key, seq)` | `std::nullopt` | `std::nullopt` | throw |
 | `rollbackKey(key, seq)` | throw | 古い値がなければ tombstone を書く | throw |
 | `rollbackTo(seq)` | throw | すでに対象シーケンス以前の key は対象外 | throw |
 
-ロールバック API は書き込み API です。新しいシーケンス番号を確保し、WAL と VersionLog にレコードを追加し、MemTable を更新し、Cluster が有効ならレプリケーション実行層にも送ります。
+ロールバックは、新しいシーケンス番号で通常の書き込み経路に復元用の変更を追加します。対象が保持境界より古い場合は `PERMANENT_FAILURE` になることがあります。
 
 ## 1 つのキーを戻す
 
-`rollbackKey(key, targetSeq)` は、指定キーを `targetSeq` 時点の状態へ戻す新しいレコードを書き込みます。
+`rollbackKey(key, targetSeq)` は、キーの値をスタンドアロンで復元します。対象時点でキーが存在しなかった場合は削除レコードを書きます。
 
 ```cpp
-auto history = db->history(bytes("profile:1"));
-if (!history.empty()) {
-    db->rollbackKey(bytes("profile:1"), history.front().seq);
+if (firstSeq) {
+    const auto result = db->rollbackKey(bytes("profile:1"), *firstSeq);
+    if (!result.complete()) {
+        for (const auto& item : result.items) {
+            const auto status = item.status;
+            const auto& message = item.message;
+        }
+    }
 }
 ```
 
-ロールバックは履歴ファイルの破壊的な書き換えではありません。新しいエンジン変更を追加し、その VersionLog エントリにロールバックフラグを付け、過去の履歴は残します。
+`RollbackResult` には操作 ID と、キーごとの `APPLIED`、`DEFERRED`、`CONFLICT`、`PERMANENT_FAILURE` が入ります。`complete()` はすべての結果が `APPLIED` の場合に真です。
 
 ## 変更されたキーをまとめて戻す
 
-`rollbackTo(targetSeq)` は VersionLog の履歴を走査し、最新バージョンが `targetSeq` より新しいキーをすべて戻します。
+`rollbackTo(targetSeq)` はスタンドアロンで、対象より後に変更されたキーを探して復元します。各キーに新しい変更を追加します。Cluster では単一キーの復元に `Revision`、複数ストリームの復元に `createClusterCheckpoint()` で作った `ClusterCheckpoint` が必要です。クラスタ全体の復元はキーごとに結果を返し、一部だけ適用される場合があります。
 
-```cpp
-db->rollbackTo(checkpointSeq);
-```
-
-この操作は慎重に扱います。対象キーごとに新しい書き込みが発生し、クラスターモードではそれらのロールバック書き込みがレプリケーション実行層にも送られます。
+`RollbackOptions::execution` は既定の `IMMEDIATE` のほか、`IMMEDIATE_AND_DEFER_FAILED` と `NEXT_STARTUP` を選べます。遅延処理を有効にすると `paths.rollbackJournalPath` に保存し、次回の起動後にワーカーが再試行します。既定の `FAIL_IF_CHANGED` は、計画時点より新しい変更を `CONFLICT` として返します。`OVERWRITE_LATEST` はその変更も過去の値で上書きします。
 
 ## 同期と終了
 

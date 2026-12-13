@@ -1,0 +1,83 @@
+---
+title: Kotlin/JVM integration
+description: Use the embedded JNI engine or a remote API client from Kotlin/JVM.
+---
+
+The [AkkaraDB JVM source](https://github.com/SwiftStorm-Studio/AkkaraDB-jvm) builds with a Java 17 toolchain. It exposes two ways to connect:
+
+| Use case | Entry point |
+|---|---|
+| Embed the byte-oriented engine in the JVM | `AkkEngine.open(...)` through JNI |
+| Store Kotlin data classes in a local database | `AkkaraDB.open(...)` and `table<T, ID>(...)` through JNI |
+| Connect to a running API server | `HttpAkkEngine`, `TcpAkkEngine`, or `GrpcAkkEngine` |
+
+The remote clients use the server's [transport API](/akkaradb-native/api/low-level/api-server/). The JNI loading steps below apply to embedded use and to starting a Native server from the JVM.
+
+## Build the JVM module
+
+The library artifact is `dev.swiftstorm:akkara-engine`. To build it from source, keep the `akkaradb-native` and `akkaradb-jvm` checkouts beside each other. The JVM build reads the gRPC definitions from `../akkaradb-native/akkara/akkserver/proto/`.
+
+```powershell
+.\gradlew.bat :akkara-engine:jar
+```
+
+Use the JVM artifact version supplied by your build or repository. The JVM artifact version, the Native release version, and the JNI ABI are separate identifiers.
+
+## Load Native and JNI DLLs
+
+The current JVM loader resolves versioned Windows DLLs. When `akkara.native.dir` is unset, it looks for a compatible release and caches downloaded libraries under the user's `.akkaradb/native/<release>/windows-x86_64/` directory.
+
+For a local or offline build, enable `AKKARADB_BUILD_JNI` in the [Native build](/akkaradb-native/build-and-install/) and build `akkaradb_jni_dist`. On Windows the build's `bin/` directory contains the Native engine and JNI DLL together. Point the JVM to that directory, or copy those two DLLs into a dedicated directory and point the JVM there:
+
+```text
+-Dakkara.native.dir=C:\path\to\native-build\bin
+```
+
+For example, the compatibility line `126.1` and JNI ABI `1` match a JNI filename of the form `akkaradb-jni-126.1.1-alpha.1+jni.1.dll`. Its linked engine from the same Native build is `akkaradb-native-126.1.1-alpha.1.dll`. Keep the matching pair and their original names together. The loader checks the JNI compatibility line and ABI, and the Native major generation. The JNI binary still imports the versioned engine DLL it was linked against.
+
+Optional transport backends use additional DLLs. Supply the API core and the selected transport DLLs when starting a Native API server from the JVM.
+
+### Embedded compatibility of the current source checkouts
+
+The current JVM source sends options payload version `5`. The current Native JNI source accepts version `1`. An embedded `open()` with these two source builds fails with `Unsupported AkkaraDB options payload version`, even when the filenames and JNI compatibility metadata match. The header of the options payload and the JNI ABI suffix are separate version checks.
+
+## Typed API example
+
+This is the application pattern for a JVM and JNI build that agree on the options payload. The nested `use` blocks close the table before the database:
+
+```kotlin
+import dev.swiftstorm.akkaradb.engine.AkkaraDB
+
+data class Account(val id: Long, val name: String)
+
+fun main() {
+    AkkaraDB.open("data/accounts").use { db ->
+        db.table<Account, Long>("accounts", Account::id).use { accounts ->
+            accounts.put(Account(1L, "Alice"))
+            println(accounts.get(1L)?.name)
+        }
+    }
+}
+```
+
+For byte-oriented operations use `AkkEngine.put(ByteArray, ByteArray)` and `getBytes`. The direct-buffer APIs take direct `ByteBuffer` instances. When using `getView` or `getViewDirect`, consume the buffer inside the returned view's `use` block. Close native views and scan cursors before closing their engine.
+
+Run the JVM module's tests against compatible local DLLs with `:akkara-engine:test` and the Gradle property `-PjniLibDir=<directory>`.
+Check the executed and skipped counts in the test report. Some embedded integration tests probe a fixed JNI library name and can skip a local build with a different release suffix.
+
+## Connect over HTTP
+
+With the [Native HTTP backend](/akkaradb-native/api/low-level/api-server/usage/) listening on `127.0.0.1:7070`, the JVM client can write and read bytes over HTTP without loading JNI:
+
+```kotlin
+import dev.swiftstorm.akkaradb.engine.HttpAkkEngine
+import dev.swiftstorm.akkaradb.engine.HttpAkkEngineOptions
+
+fun main() {
+    HttpAkkEngine.connect(HttpAkkEngineOptions(host = "127.0.0.1", port = 7070)).use { client ->
+        val key = "account:1".encodeToByteArray()
+        client.put(key, "Alice".encodeToByteArray())
+        println(client.getBytes(key)?.decodeToString())
+    }
+}
+```

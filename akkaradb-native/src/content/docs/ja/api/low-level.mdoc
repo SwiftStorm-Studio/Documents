@@ -11,7 +11,7 @@ description: AkkEngine、API サーバー、Cluster、VersionLog を含む Nativ
 |---|---|
 | `AkkEngine` | バイト列キー / 値の基本操作、スキャン、設定、統計、ストレージ挙動、エンジンのライフサイクル。 |
 | API サーバー | HTTP、TCP、gRPC から `AkkEngine` インスタンスを扱う方法。 |
-| Cluster | Primary / Replica 実行層、レプリケーション、ルーティング、ノード設定。 |
+| Cluster | Primary / Replica の複製、Raft、パーティションルーティング、STRIPE 配置、ノード設定。 |
 | VersionLog | 履歴、過去時点読み取り、ロールバック、ファイル配置、運用上の制限。 |
 
 ## 目的別に読む
@@ -20,10 +20,11 @@ description: AkkEngine、API サーバー、Cluster、VersionLog を含む Nativ
 |---|---|
 | `AkkEngine` を直接使う | [AkkEngine の使い方](/akkaradb-native/ja/api/low-level/akkengine/usage/) |
 | エンジンの保存経路を理解する | [AkkEngine のアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/akkengine/) |
+| 再起動後に復旧できる書き込みの条件を調べる | [WAL と耐久性](/akkaradb-native/ja/api/low-level/architecture/wal/) |
 | エンジンオプションを設定する | [AkkEngine の設定オプション](/akkaradb-native/ja/api/low-level/options/) |
 | 実行時カウンタを読む | [AkkEngine の統計情報](/akkaradb-native/ja/api/low-level/stats/) |
 | エンジンをネットワーク API として公開する | [API サーバー](/akkaradb-native/ja/api/low-level/api-server/) |
-| Primary / Replica のレプリケーションを動かす | [Cluster](/akkaradb-native/ja/api/low-level/cluster/) |
+| レプリケーションモードを選び、構成する | [Cluster](/akkaradb-native/ja/api/low-level/cluster/) |
 | 履歴とロールバックを使う | [VersionLog](/akkaradb-native/ja/api/low-level/version-log/) |
 
-C++ 構造体とテーブル風の操作が主目的なら、高レベル API を使う方が自然です。
+C++ 構造体やテーブル操作については、[高レベル API](/akkaradb-native/ja/api/high-level/)を参照してください。

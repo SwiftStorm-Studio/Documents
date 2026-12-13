@@ -12,6 +12,7 @@ description: AkkEngine API サーバーを有効化し、HTTP、TCP、gRPC か�
 ```cpp
 #include "akk/engine/AkkEngine.hpp"
 
+#include <iostream>
 #include <utility>
 
 namespace engine = akkaradb::engine;
@@ -30,12 +31,12 @@ int main() {
 
     auto db = engine::AkkEngine::open(std::move(opts));
 
-    // エンジンが開いている間、HTTP リスナーも起動しています。
+    std::cin.get(); // Enter を押すまでリスナーを起動します。
     db->close();
 }
 ```
 
-`api.backends` が空の場合、現在のビルドに含まれている通信方式がまとめて起動されます。多くのローカルビルドでは HTTP と TCP が対象です。gRPC は、本物の Protobuf/gRPC バックエンドが有効なビルドでだけ含まれます。
+`AKKARADB_BUILD_API_SERVERS` で集約サーバーをビルドし、`AKKARADB_BUILD_API_HTTP`、`AKKARADB_BUILD_API_TCP`、`AKKARADB_BUILD_API_GRPC` で通信方式を選びます。同じ Native ビルドの集約サーバーと対象の通信ライブラリを配置してください。`api.backends` が空の場合は、集約サーバーのビルド時に有効だった通信方式をすべて読み込みます。要求したバックエンドを読み込めない場合は起動エラーになります。集約サーバーの場所は `api.serverBackendPath`、個別の通信方式は `api.httpBackendPath`、`api.tcpBackendPath`、`api.grpcBackendPath` で指定します。個別指定がない場合は共通の `api.transportBackendPath` が使われます。
 
 公開環境や共有環境では、通信方式を明示し、TLS を使う構成を推奨します。`PLAIN` はローカル開発では便利ですが、安全なデプロイの既定値として扱うべきではありません。
 
@@ -43,9 +44,9 @@ int main() {
 
 | 通信方式 | 向いている用途 |
 |---|---|
-| HTTP | 手元での確認、ローカルツール、スクリプト、簡単なサービス連携。 |
-| TCP | AK5 バイナリフレームを直接実装できる、高スループット向けクライアント。 |
-| gRPC | gRPC バックエンドを含むビルドで、生成クライアントやサービス定義を使いたい場合。 |
+| HTTP (7070) | バイナリボディとクエリ文字列のキーを使うローカル確認、ツール、スクリプト。 |
+| TCP (7071) | AK1 バイナリフレームのプロトコルバージョン 1 を実装するクライアント。 |
+| gRPC (7072) | gRPC バックエンドを含むビルドで `akkaradb.grpcapi.v1.AkkaraDB` の生成クライアントを使う場合。 |
 
 どの通信方式でも、基本はバイト列指向のキー/値操作です。最初の連携では HTTP から始めるのが扱いやすいです。より低いオーバーヘッドや生成クライアントが必要になった段階で、TCP や gRPC を選びます。
 
@@ -54,10 +55,10 @@ int main() {
 サーバーが `127.0.0.1:7070` で起動していれば、基本操作は `curl` で確認できます。
 
 ```powershell
-curl -s -X POST "http://127.0.0.1:7070/v1/put?key=user:1" --data "Alice"
-curl -s "http://127.0.0.1:7070/v1/get?key=user:1"
-curl -s "http://127.0.0.1:7070/v1/ping"
-curl -s -X DELETE "http://127.0.0.1:7070/v1/remove?key=user:1"
+curl.exe --fail -X POST "http://127.0.0.1:7070/v1/put?key=user%3A1" --data-binary "Alice"
+curl.exe --fail "http://127.0.0.1:7070/v1/get?key=user%3A1"
+curl.exe --fail "http://127.0.0.1:7070/v1/ping"
+curl.exe --fail -X DELETE "http://127.0.0.1:7070/v1/remove?key=user%3A1"
 ```
 
 キーはクエリ文字列で渡され、サーバー側で percent decode されます。`/v1/put` のリクエストボディは、そのまま生の値として保存されます。`/v1/get` は値のバイト列を返し、キーが存在しない場合は `404` を返します。
@@ -79,12 +80,13 @@ curl -s -X DELETE "http://127.0.0.1:7070/v1/remove?key=user:1"
 | `GET` | `/v1/history` | `key`, optional `stream` | version history を binary payload または chunked stream で返します。 |
 | `POST` | `/v1/rollbackTo` | `seq` | エンジン全体を指定 sequence へ戻します。 |
 | `POST` | `/v1/rollbackKey` | `key`, `seq` | 1 つのキーを指定 sequence へ戻します。 |
+| `POST` | `/v1/rollbackToDetailed`、`/v1/rollbackKeyDetailed` | 上記に加えて任意の `execution`、`conflict` | 操作 ID と項目ごとの結果を返します。 |
 | `POST` | `/v1/batchPut` | binary body | 複数の key/value entry を保存します。 |
 | `POST` | `/v1/batchGet` | binary body | キーごとに結果を返します。 |
 | `POST` | `/v1/forceSync` | なし | durable state を強制同期します。 |
 | `POST` | `/v1/forceFlush` | なし | MemTable state を SST storage へ flush します。 |
 | `POST` | `/v1/runBlobGc` | なし | Blob garbage collection を実行します。 |
-| `GET` | `/v1/stats` | なし | compact binary stats snapshot を返します。 |
+| `GET` | `/v1/stats` | 任意の `format=json` | コンパクトなバイナリ統計、または standalone 統計の JSON を返します。 |
 
 `putHinted` と `removeHinted` は、呼び出し側がすでに key fingerprint を計算している場合の hot path です。通常のクライアントは `put` と `remove` から使うのが自然です。
 
@@ -122,6 +124,12 @@ response の `status` は TCP の status enum と同じです。`0x00` は OK、
 
 呼び出し側が行を逐次処理でき、レスポンス全体を先にメモリへためる必要がない場合に向いています。wire format は [API サーバーのアーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/api-server/#http-ストリーミング) に分けています。
 
+## Standalone トランザクション
+
+`POST /v1/transaction/begin` は、空のボディで Serializable、値が `1` の単一バイトで Snapshot Isolation を開始します。レスポンスの 16 バイトを 32 桁の 16 進数に変換し、専用の `/v1/transaction/` ルートに `X-Akkara-Transaction` ヘッダーで送ります。たとえば `POST /v1/transaction/put?key=user%3A1` で値を準備し、同じヘッダーで `POST /v1/transaction/commit` を送ります。取り消す場合は `POST /v1/transaction/rollback` を使います。
+
+ハンドルは、そのエンジンのベアラー資格情報として扱います。接続が切れても、完了または期限切れまでは利用できます。`GET /v1/transaction/active` が示すのはハンドルの生存状態です。以前のコミット結果は判定できません。ステータスとフレームの対応は [トランザクションの通信仕様](/akkaradb-native/ja/api/low-level/architecture/api-server/#standalone-トランザクション) を参照してください。
+
 ## TLS と公開範囲
 
 API サーバーの TLS は `api.transportMode` と `api.tls` で制御します。同じ通信モードが、有効化された API 通信方式へ適用されます。
@@ -136,8 +144,12 @@ opts.api.tls.verifyPeer = true;
 
 ローカル開発では `127.0.0.1` に bind するのが扱いやすいです。`0.0.0.0` や外部 interface へ bind する場合は、TLS、リクエスト制限、運用上のアクセス制御を先に決めてから公開してください。
 
+低レベル API の既定の通信方式は TLS です。HTTP と TCP は証明書と鍵が揃っていない場合に PSK を使います。組み込みの PSK 設定を避けるには、独自の事前共有鍵を設定してください。gRPC で TLS を有効にするには証明書と秘密鍵を指定します。パスが両方とも空の場合、オプションが TLS でも、gRPC は非暗号化の資格情報を使います。
+
 ## エラー処理
 
 期待される不存在は例外ではありません。HTTP の `GET` は missing key に対して `404` を返し、TCP と gRPC でも対応する not-found status を返します。
 
 不正なリクエスト、不正な payload、storage failure、close 済みエンジンへのアクセスはエラーです。HTTP では、不正なリクエストは `400`、未知の path や missing key は `404`、内部の engine 操作が例外を投げた場合は `500` になります。
+
+Cluster のルーティングエラーはターゲットと結果を構造化して返し、固有のステータスを使います。変更を再試行する前に結果を確認してください。応答を失っても受付済みの操作は適用されている場合があります。API サーバーのセッションハンドルは standalone 専用です。Native の Cluster トランザクションとリクエスト ID については [Cluster アーキテクチャ](/akkaradb-native/ja/api/low-level/architecture/cluster/) を参照してください。

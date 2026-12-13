@@ -12,8 +12,6 @@ The most common embedded setup only needs `paths.dataDir` and a few durability c
 ```cpp
 akkaradb::engine::AkkEngineOptions opts;
 opts.paths.dataDir = "data/akkaradb";
-opts.wal.syncMode = akkaradb::engine::wal::WalSyncMode::ASYNC;
-opts.runtime.sstPromoteReads = true;
 
 auto db = akkaradb::engine::AkkEngine::open(std::move(opts));
 ```
@@ -27,6 +25,8 @@ When `paths.dataDir` is set, empty component paths are derived from it.
 | `paths.sstDir` | `<dataDir>/sstable` |
 | `paths.manifestPath` | `<dataDir>/manifest.akmf` |
 | `paths.versionLogPath` | `<dataDir>/history.akvlog` |
+| `paths.transactionDir` | `<dataDir>/transactions` |
+| `paths.rollbackJournalPath` | `<dataDir>/rollback-journal.akrb` |
 | `paths.clusterConfigPath` | `<dataDir>/cluster.akcc` |
 | `paths.nodeIdPath` | `<dataDir>/node.id` |
 
@@ -56,15 +56,44 @@ opts.components.sstEnabled = false;
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `runtime.writerThreads` | `0` | Reserved for writer parallelism; `0` means engine-selected behavior. |
+| `runtime.writerThreads` | `0` | Writer-count hint used in deriving MemTable and WAL shard counts. |
 | `runtime.recoverWal` | `true` | Replays WAL files on startup. |
+| `runtime.truncateCorruptWalOnRecovery` | `false` | Physically truncates WAL beyond the accepted recovery prefix. |
+| `runtime.ignoreVersionLogSupplementErrors` | `false` | Allows startup from the valid WAL prefix if VersionLog supplementation fails after WAL corruption. |
 | `runtime.recoverSst` | `true` | Recovers SST metadata and files on startup. |
 | `runtime.pruneWalOnFlush` | `true` | Removes WAL segments already covered by a durable flush checkpoint. |
 | `runtime.forceFlushOnClose` | `true` | Flushes pending MemTable data when `close()` runs. |
 | `runtime.forceSyncOnClose` | `true` | Forces durable state to disk when `close()` runs. |
 | `runtime.sstPromoteReads` | `false` | Promotes SST hits back into MemTable to speed repeated reads. |
+| `runtime.generationLayoutEnabled` | `false` | Places mutable files under `generations/gen-N/` and selects the active generation with `current.akgen`. |
 
 `sstPromoteReads` is useful for read-heavy embedded workloads. Leave it off when you want read paths to avoid mutating in-memory state, such as storage-engine tests.
+
+## Write Acknowledgement and Visibility
+
+`runtime.writePolicy` defaults to `CUSTOM`, with `runtime.writeDurability = SYNCED` and `COMMIT_ORDER` visibility in the option defaults. `SAFE` pairs `SYNCED` with `COMMIT_ORDER`; `BALANCED` uses `WRITTEN` with `COMMIT_ORDER`; `FAST` uses `ENQUEUED` when WAL is enabled, or `MEMORY` otherwise, with `APPLIED` visibility. An explicit `runtime.visibility.readVisibility` overrides the preset visibility. Use `stats().config` to inspect the resolved values.
+
+- `SYNCED` waits for a storage sync. `WRITTEN` waits for the WAL bytes to reach the OS file cache. `ENQUEUED` waits for acceptance by the async WAL queue. `MEMORY` requires WAL to be disabled.
+- `COMMIT_ORDER` publishes the completed sequence prefix. `APPLIED` exposes mutations as they reach the MemTable. `runtime.scanConsistency` defaults to `WEAK_ORDERED`; choose `PINNED_SNAPSHOT` for an ordinary standalone scan/count with fixed sources.
+- `runtime.sequence.allocation` defaults to `GLOBAL_ATOMIC`. `THREAD_LOCAL_RANGES` requires `APPLIED` visibility, a range size greater than 1, and both Cluster and VersionLog disabled. Native standalone transactions require `GLOBAL_ATOMIC`.
+- `runtime.backpressure.maxMemtableImmutableTables` and `maxSstL0Files` default to 0, leaving those admission limits off. When enabled, each can block or fail fast. The default wait timeout is 30,000 ms, and 0 permits indefinite waiting.
+
+`runtime.parallelWriteOrder` defaults to `APPLY_ORDER`. `KEY_SEQUENCE` serializes writers on the same ordering stripe before assigning a sequence and requires `COMMIT_ORDER` with `GLOBAL_ATOMIC`. `runtime.sequence.commitWindowSize = 0` picks the engine default. `runtime.backpressure.waitMicros` defaults to 100 µs. Blocking SST backpressure requires background compaction.
+
+## Standalone Transaction Limits
+
+| Field under `transactions` | Default | Meaning |
+|---|---:|---|
+| `maxOpen` | 64 | Retained transaction snapshots, including surviving cursors. |
+| `maxLifetimeMs` | 300,000 | Deadline checked during session operations and commit. |
+| `maxWrites` | 65,536 | Distinct keys staged by one transaction. |
+| `maxWriteBytes` | 64 MiB | Staged keys and values plus accounting overhead. |
+| `maxReadSetBytes` | 32 MiB | Serializable point and range validation set. |
+| `maxPinnedBytes` | 512 MiB | Conservatively accounted retained MemTable data. |
+| `maxTrackedBytes` | 64 MiB | Mutation tracking budget. Overflow invalidates open sessions. |
+| `maxJournalBytes` | 256 MiB | Retained redo budget for persistent transactions. |
+
+For persistent standalone transactions, retain `paths.transactionDir` with the rest of the database and enable recovery for configured WAL and SST components. Generation layout requires a new or already generation-managed root. Moving an existing flat database into it requires an explicit migration.
 
 ## MemTable Options
 
@@ -74,7 +103,11 @@ opts.components.sstEnabled = false;
 | `memtable.expectedConcurrentWriters` | `0` | Hint used for automatic shard sizing. |
 | `memtable.autoShardCountCap` | `128` | Upper bound for automatic shard count. |
 | `memtable.thresholdBytesPerShard` | `64 MiB` | Approximate per-shard flush threshold. |
-| `memtable.backendFactory` | `nullptr` | Optional custom MemTable implementation factory. |
+| `memtable.flushMode` | `AUTO` | Resolves to `BYTES_PER_SHARD` for a positive threshold or `MANUAL_ONLY` for zero. |
+| `memtable.flushInputMode` | `MATERIALIZE_VECTOR` | Select `STREAMING` to pass an iterator into SST flush. |
+| `memtable.backendFactory` | `nullptr` | Factory for an ordered MemTable backend. Defaults to SkipList. |
+| `memtable.backendFactoryWithOptions` | `nullptr` | Factory accepting `memtable.backendOptions`. Takes precedence when both factories are set. |
+| `memtable.backendOptions` | Backend defaults | Tune version retention where supported, or the mutable scan behavior for B+Tree. |
 | `memtable.onFlush` | `nullptr` | Internal flush callback; applications normally leave this unset. |
 
 For write-heavy workloads, raise `thresholdBytesPerShard` to reduce flush frequency. For constrained memory environments, lower it and monitor `stats.memtable.approxBytes`.
@@ -83,30 +116,35 @@ For write-heavy workloads, raise `thresholdBytesPerShard` to reduce flush freque
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `wal.walDir` | derived | Directory for WAL segments. |
-| `wal.syncMode` | `SYNC` | Durability mode: `SYNC`, `ASYNC`, or `OFF`. |
+| `paths.walDir` | derived | Directory for WAL segments. |
+| `wal.syncMode` | `SYNC` | Compatibility shorthand used for settings left at `AUTO`. |
+| `wal.execution` | `AUTO` | `INLINE` on the caller or `ASYNC` with a shard worker. |
+| `wal.syncPolicy` | `AUTO` | Sync scheduling policy: `ALWAYS`, `ON_SYNC_ACK`, or `NEVER`. |
+| `wal.backpressure` | `BLOCK` | Wait for async queue space or choose `FAIL_FAST`. |
 | `wal.shardCount` | `0` | WAL shard count; `0` means one per hardware thread, capped internally. |
 | `wal.groupN` | `128` | Max entries per grouped async flush. |
 | `wal.groupMicros` | `100` | Max async flush delay in microseconds. |
 | `wal.groupBytes` | `4 MiB` | Max bytes per grouped async flush. |
 | `wal.asyncMaxPendingBytes` | `64 MiB` | Backpressure limit for pending async WAL data. |
 
-Use `SYNC` when every write should cross an fsync boundary before returning. Use `ASYNC` for higher throughput when a small durability window is acceptable. Use `OFF` only for temporary data or controlled benchmarks.
+With both settings at `AUTO`, `SYNC` resolves to `INLINE + ALWAYS`, `ASYNC` to `ASYNC + ON_SYNC_ACK`, and `OFF` to `INLINE + NEVER`. Use `components.walEnabled` to switch WAL off. A `SYNCED` acknowledgement requires a sync policy other than `NEVER`. Set an explicit shard count within 1–16 when the writer-thread hint would derive a larger value. See [WAL Architecture](/akkaradb-native/api/low-level/architecture/wal/).
 
 ## SST Options
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `sst.sstDir` | derived | Directory for SST files. |
+| `paths.sstDir` | derived | Directory for SST files. |
 | `sst.maxLevels` | `7` | Number of LSM levels. |
 | `sst.maxL0Files` | `4` | L0 file count before compaction pressure rises. |
 | `sst.l1MaxBytes` | `64 MiB` | Level 1 size budget. |
 | `sst.levelSizeMultiplier` | `10.0` | Size growth multiplier between levels. |
-| `sst.targetFileSize` | engine default | Target SST file size. |
-| `sst.blockSize` | engine default | Data block size inside SST files. |
-| `sst.bloomBitsPerKey` | engine default | Bloom filter density. |
+| `sst.targetFileSize` | `64 MiB` | Target SST file size. |
+| `sst.blockSize` | `32 KiB` | Data block size inside SST files. |
+| `sst.bloomBitsPerKey` | `10` | Bloom filter density. |
 | `sst.blockCacheBytes` | `64 MiB` | SST block cache budget. |
 | `sst.compactThreads` | `2` | Background compaction thread count. |
+| `sst.compactionMode` | `AUTO` | Resolves to `DISABLED` with zero workers, otherwise `BACKGROUND`. |
+| `sst.trackBlobReferences` | `true` | Tracks references for Blob collection. Disable only for records free of Blob references. |
 | `sst.codec` | `ZSTD` | SST compression codec. |
 
 If L0 stalls appear in stats, increase compaction capacity or tune file sizes. If reads miss cache frequently, consider raising `blockCacheBytes`.
@@ -115,19 +153,19 @@ If L0 stalls appear in stats, increase compaction capacity or tune file sizes. I
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `blob.blobDir` | derived | Directory for Blob files. |
-| `blob.thresholdBytes` | engine default | Values at or above this size are stored as blobs. |
+| `paths.blobDir` | derived | Directory for Blob files. |
+| `blob.thresholdBytes` | `16 KiB` | Values at or above this size are stored as blobs. |
 | `blob.codec` | `NONE` | Blob compression codec. |
 | `blob.gcOnFlush` | `false` | Runs Blob GC as part of flush activity. |
 | `blob.gcOnClose` | `false` | Runs Blob GC when closing. |
 
-Blob storage keeps large values out of MemTable and SST payloads. Do not combine Blob GC with version-history assumptions unless you have verified old versions no longer need the blob files.
+Blob storage keeps large values in separate files. Orphan collection requires VersionLog to be disabled. See [Blob Architecture](/akkaradb-native/api/low-level/architecture/blob/).
 
 ## VersionLog Options
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `vlog.logPath` | derived | Version log file path. |
+| `paths.versionLogPath` | derived | Version log file path. |
 | `vlog.syncMode` | `ASYNC` | Version log sync mode: `SYNC`, `ASYNC`, or `BATCHED_SYNC`. |
 | `vlog.groupN` | `128` | Max entries per grouped flush. |
 | `vlog.groupMicros` | `500` | Max grouped flush delay. |
@@ -135,6 +173,9 @@ Blob storage keeps large values out of MemTable and SST payloads. Do not combine
 | `vlog.asyncMaxPendingBytes` | `64 MiB` | Backpressure limit for pending version-log data. |
 | `vlog.writeAdmission` | `SERIAL` | Write admission mode: `SERIAL`, `PREPARE_PARALLEL`, or `PARALLEL`. |
 | `vlog.parallelWriteLanes` | `0` | Parallel writer lane count; `0` chooses a bounded hardware-derived value when `PARALLEL` is used. |
+| `vlog.serialAppendMode` | `PIPELINED` | Select `WAIT_PREVIOUS_APPEND` to wait for the preceding append under `SERIAL`. |
+| `vlog.parallelPendingLimitScope` | `PER_LANE` | Applies the pending-byte limit per lane for `PARALLEL`; `GLOBAL` shares it across lanes. |
+| `vlog.readVisibility` | `COMMIT_ORDER` | History read visibility. `APPLIED` is also available. |
 | `vlog.recoveryMode` | `EAGER` | Recovery mode: `EAGER` or `BACKGROUND`. |
 | `vlog.codec` | `NONE` | VersionLog value codec: `NONE` or `ZSTD`. |
 | `vlog.zstdCompressionLevel` | `1` | Zstd level for new VersionLog records when `codec = ZSTD`. |
@@ -191,6 +232,11 @@ TCP settings:
 | `api.tcpIoBackend` | TCP I/O backend selection. |
 | `api.tcpWorkerThreads` | TCP worker thread count; `0` means automatic behavior. |
 | `api.tcpAcceptQueueLimit` | Maximum accepted sockets waiting for workers. |
+| `api.tcpAcceptQueueTimeoutMs` | Worker-queue timeout. Defaults to 60,000 ms. |
+| `api.tcpRecvBufferBytes`, `api.tcpSendBufferBytes` | Socket buffer sizes. Zero leaves selection to the OS. |
+| `api.tcpPipelineBatchLimit` | Pipeline batch limit. Defaults to 64. |
+| `api.tcpMaxBatchItems` | Maximum batch items. Defaults to 4,096. |
+| `api.tcpMaxPendingResponseBytes` | Limit for unsent response bytes. Defaults to 8 MiB. |
 | `api.tcpListenBacklog` | OS listen backlog. |
 | `api.tcpReadTimeoutMs` | Read timeout in milliseconds. |
 | `api.tcpWriteTimeoutMs` | Write timeout in milliseconds. |
@@ -208,6 +254,7 @@ gRPC settings:
 | `api.grpcMaxPollers` | Maximum poller count. |
 | `api.grpcMaxConcurrentStreams` | HTTP/2 stream concurrency limit. |
 | `api.grpcResourceQuotaBytes` | gRPC resource quota in bytes. |
+| `api.grpcMaxBatchItems`, `api.grpcMaxScanItems`, `api.grpcMaxHistoryEntries` | Limits for batch, range, and history items. Each defaults to 4,096. |
 
 TLS settings:
 
@@ -231,7 +278,7 @@ For startup examples and HTTP endpoints, see [API Server Usage](/akkaradb-native
 |---|---|
 | Unit test | Disable WAL, Blob, manifest, and SST. |
 | Durable embedded DB | Set `paths.dataDir`; keep WAL, manifest, and SST enabled. |
-| Write throughput | Use `wal.syncMode = ASYNC`; tune WAL group limits; monitor pending bytes. |
+| Write throughput | Choose async WAL execution and a return boundary; monitor pending bytes. |
 | Read-heavy cache | Enable `runtime.sstPromoteReads`; size SST block cache. |
 | Time travel | Enable `components.versionLogEnabled`; choose `vlog.syncMode` deliberately. |
 | External server | Enable `components.apiEnabled`; configure backend limits and TLS. |

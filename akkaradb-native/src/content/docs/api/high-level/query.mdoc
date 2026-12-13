@@ -1,204 +1,141 @@
 ---
 title: Query
-description: C++ typed query expressions, bytecode rewrite support, QueryView methods, and index planning behavior.
+description: Native C++ predicates, the optional AOT rewriter, index planning, and query pipelines.
 ---
 
-The high-level query API has two execution paths.
-
-The normal C++ API builds typed expression objects through overloaded operators and field proxy objects. This path uses lambdas such as `[](auto row) { ... }` and does not require a compiler plugin.
-
-Native builds may also run the optional `akkara-query` Clang plugin. In that path, supported typed lambdas such as `[](const Profile& row) { ... }` are rewritten at compile time into bytecode descriptors that can run directly over row bytes when possible.
+`PackedTable::query()` starts an unfiltered view. Pass a const-callable C++ predicate to filter entities. The normal build can run the same source as a build using the optional `akkara-query` Clang rewriter.
 
 ## Setup
-
-Fields used in a query must be registered with `AKKARADB_ENTITY` or `AKKARADB_QUERYABLE`.
 
 ```cpp
 struct Profile {
     uint64_t id;
     std::string email;
-    std::string name;
     uint32_t age;
 };
 
-AKKARADB_ENTITY(Profile, id, email, name, age);
+auto profiles = db->table<&Profile::id>("profiles");
+profiles.indexed<&Profile::age>().prefixIndexed<&Profile::email>();
 ```
 
-Register normal field indexes for equality, membership, and numeric range predicates. Register prefix indexes when `startsWith()` or prefix `like()` must avoid a full field-index scan.
-
-```cpp
-profiles.indexed<&Profile::email>()
-        .indexed<&Profile::age>()
-        .indexed<&Profile::name>()
-        .prefixIndexed<&Profile::email>();
-```
+Register indexes before populating the data they should cover, and keep the registration consistent on writer handles. The native query API accepts ordinary entity lambdas. `AKKARADB_REF_ENTITY` is useful for declaring reference traits.
 
 ## Basic Query
 
 ```cpp
-auto adults = profiles
-    .query([](auto profile) {
-        return profile.age >= 18;
-    })
-    .limit(10)
+const uint32_t minAge = 18;
+auto matches = profiles.query([minAge](const Profile& profile) {
+    return profile.age >= minAge;
+}).where([](const Profile& profile) {
+    return profile.email.starts_with("alice");
+});
+
+auto firstTen = matches.limit(10).toVector();
+auto count = matches.count();
+```
+
+A view is lazy. Keep the table and engine alive while a view or iterator refers to them. Predicates run in the order added and short-circuit. Captures by reference follow ordinary C++ lifetime rules. Each traversal acquires its own read cut.
+
+| Method | Behavior |
+|---|---|
+| `where(predicate)` | Adds a filter. Each chained call on a typed view changes its type. |
+| `offset(n)`, `limit(n)` | Slice the matched results in encoded primary-key order. |
+| `first()`, `any()`, `count()` | Return the first entry, whether a match exists, or the number of matches. |
+| `toVector()`, `primaryKeys()` | Materialize entries or create a view over the matching keys. |
+| `erase()` | Convert the typed view into `PackedTable::QueryView` for dynamic composition or storage. |
+
+All table-view filters run before its slice, even in `query().limit(10).where(predicate)`. A projection pipeline or JOIN applies its filters and slices in call order. A zero table limit opens no scan.
+
+## Native AOT Rewrite
+
+The experimental Clang plugin emits C++ evaluators and index hints. Compile the rewritten sources with the application compiler. The fully decoded path evaluates entity predicates normally. Eligible rewritten predicates read fields lazily from BinPack, preserve C++ operators and short-circuit behavior, and share a field cache across the predicates for each candidate.
+
+Examples of recognized operations include selected string observers (`starts_with`, `find`), scalar access to built-in arrays and vectors, const container observations, and verified calls to standard algorithms such as `std::ranges::any_of`. Some operations can borrow checked string bytes or traverse a lazy range; other operations use the original field type and decode its value. Library-dependent features require the corresponding C++23 standard-library implementation.
+
+The rewriter checks inline bodies and visible helper definitions. It keeps cases that need the original entity on the decoded path and diagnoses unverified operations where applicable. Named predicates can be used as a decoded baseline. A supported `const auto&` predicate on a named table can use raw reads without extracted bounds. Reference captures follow live values and do not produce index bounds.
+
+### Rewriter Coverage And Diagnostics
+
+| Shape | Eligible native path |
+|---|---|
+| Integral and enum fields | A fixed-width field read checks the encoded size. A partial read requires the adapter to declare the corresponding capability. |
+| String operations | Selected comparisons and immediate observers can borrow checked bytes. Positional calls with range checks and uses that need the original string keep normal C++ behavior. |
+| Nested aggregate members | Compatible BinPack offset tables can read the member path without decoding unrelated fields. A custom adapter may require materializing a subtree. |
+| Vector and array operations | Selected subscripts and algorithms can use a lazy range of fixed-width arithmetic or enum values. The callback type, projection and iterator use must preserve C++ behavior. |
+| String and aggregate elements | Eligible `any_of`, `all_of`, `none_of` and `count_if` callbacks can visit borrowed strings or element fields. The temporary reads stay within the callback. |
+| Optional and product access | Some built-in scalar comparisons can read an optional payload, pair member or `std::get<I>` component directly. |
+| Whole entities, refs and custom adapters | Evaluation uses the needed decoded objects and the normal reference bindings. |
+
+The rewriter checks the effects and transitive calls of supported helper definitions. Mutating or volatile operations and unverified calls are outside its validation contract. Run the plugin in `dump` mode to see source-located remarks about raw versus decoded eligibility and index-bound extraction. Keep the usual build and rewritten build on the same application source when comparing their results.
+
+## Index Planning
+
+Candidates can come from a primary point or range, a secondary or prefix index, a composite or collection index, a union or intersection, or a table scan. Only safe leading conditions can become bounds. Integral comparisons must retain field ordering after C++ conversions. For a conjunction, a useful indexed guard can narrow the candidates before the rest of the predicate runs. For an index union, every branch must be represented. Candidate rows are checked against the original predicate unless the selected bounds prove it completely.
+
+```cpp
+profiles.analyzeQueryStatistics();
+auto plan = matches.explain();
+auto actual = matches.explainAnalyze();
+auto countActual = matches.explainAnalyze(akkaradb::query::ExplainTerminal::count);
+```
+
+Run `analyzeQueryStatistics()` between operations on the same handle to sample row and index distributions. Estimates are handle-local and only affect cost. `explain()` reports candidate paths, selected bounds, predicate mode, snapshot and budget without executing the query. `explainAnalyze()` executes the query and reports the actual path, candidates, matches, index entries, row reads, decoding, timing, and any fallback. Its byte counters describe encoded data or memory charges.
+
+Index coverage and the read snapshot are checked at execution. Buffering candidate keys defaults to about 8 MiB where required. Use `keyBufferBudget(bytes)` to adjust it. If coverage cannot be established or the budget is exceeded, the eligible executor can fall back to the table range at the same read cut. A condition under a supported standard algorithm can use a registered collection-element index. `queryElement<&Row::tags>(value)` supplies an explicit equality query over that field.
+
+### Choosing And Interpreting Access Paths
+
+| Goal | Eligible access |
+|---|---|
+| Exact primary key or bounded primary-key interval | Point or range scan. Unfiltered key enumeration and count can avoid reading full values. |
+| Eligible top-level equality or integral range | A covered single-field secondary index. Supported direct string equality and `starts_with()` can use a string or prefix index. |
+| Leading fields of a composite index | Equality on a leading prefix, optionally followed by integral bounds or a string prefix on the next segment. |
+| Collection membership | An explicit `queryElement()`, or a supported leading `std::ranges::any_of`, `contains`, or `find` compared with the end of the same field. |
+| Combined conditions | Compatible bounds can be intersected, or unioned when every disjunct can be represented. The local union planner supports up to 32 individually indexed equality or integral-range terms. |
+
+Automatic local secondary and prefix selection requires a standalone engine with global sequence allocation. It checks coverage before using an index and rechecks the table-write state around snapshot acquisition. Incomplete or conflicting entries can leave an explicit lookup usable while automatic access falls back. Suitable ordered streams can merge and deduplicate incrementally. Other streams buffer and sort candidate keys within the key budget.
+
+```cpp
+struct Article {
+    uint64_t id;
+    std::vector<std::string> tags;
+};
+auto articles = db->table<&Article::id>("articles");
+articles.collectionIndexed<&Article::tags>();
+articles.put({1, {"guide", "cpp"}});
+auto guides = articles.queryElement<&Article::tags>(std::string{"guide"});
+auto guideIds = guides.primaryKeys().toVector();
+```
+
+A collection index stores one posting per distinct indexed element value in a row. The explicit equality query returns each matching row once. To index a direct field of an element aggregate, pass it as the second member pointer, then use the same member pair with `queryElement()`. When the planner extracts a condition from `any_of`, the original callback still checks all of its conditions on the same element. Separate quantifiers can match separate elements.
+
+`explainAnalyze()` defaults to the row-producing terminal. Pass `query::ExplainTerminal::primaryKeys`, `count` or `any` to measure that terminal, or use `explainAnalyzeSelect()` for projection. Inspect `actual_access`, `actual_snapshot` and `actual_covering` together. An index path in `explain()` does not establish index use, a covering result or fewer disk reads.
+
+## Projection, Aggregation, And Ordering
+
+```cpp
+auto projected = matches.select([](const Profile& profile) {
+    return std::pair{profile.id, profile.email};
+}).toVector();
+auto meanAge = matches.average([](const Profile& profile) { return profile.age; });
+auto youngest = matches.topK(10, [](const Profile& profile) { return profile.age; })
     .toVector();
 ```
 
-`query()` returns a lazy view. It is evaluated when you iterate it or call a terminal method.
+`select()` and reductions can stream through one traversal. Use owning projection values. A supported rewritten selector can read raw fields and, when the index keys contain all required values, use a covering scan. An eligible projection can be one scalar or string, or a pair or tuple built directly from covered fields and the primary key. Use `explainAnalyzeSelect(selector)` to profile a projection.
 
-| Method | Result |
-|---|---|
-| `where(fn)` | Adds another predicate with logical `AND`. |
-| `limit(n)` | Limits matched rows. |
-| `first()` | Returns `std::optional<Entry>`. |
-| `any()` | Returns `bool`. |
-| `count()` | Counts matched rows. |
-| `toVector()` | Materializes matched entries. |
+`orderBy()` and `thenBy()` preserve source order for ties. Eligible ascending orders may stream in index order. Depending on the bounds, budget and comparator, other cases use a bounded heap or a full sort. `distinct()`, `groupBy()` and `groupReduce()` support buffering limits. Exceeding a configured retained-memory limit throws `std::length_error`. On empty input, `count()` and numeric `sum()` return zero, while `average()`, `min()` and `max()` return empty optionals.
 
-Query result order is not a stable API contract. Sort materialized results in application code when order matters.
+### Ownership And Buffering
 
-## Supported Expressions
+Projection results and retained keys, rows and reducer states own their data. A selector can return a reference to an owning value when the operator copies it. A view, span, pointer, or iterator into the current row cannot be retained as a result. An opaque owning type can specialize `akkaradb::query::QueryValueOwnership<T>` when its author can guarantee an independent lifetime.
 
-| Expression | Example |
-|---|---|
-| Equality and comparison | `profile.age >= 18` |
-| Logical operators | `profile.age >= 18 && profile.name != "Bob"` |
-| List membership | `profile.name.in({"Alice", "Carol"})` |
-| Negative membership | `profile.age.notIn(std::vector<uint32_t>{17, 41})` |
-| String prefix/search | `profile.email.startsWith("a@")`, `profile.email.contains("@")` |
-| SQL-like string pattern | `profile.email.like("a@%")` |
-| Optional checks | `profile.nickname.isNull()` |
-| Nested fields | `user.address.template field<&Address::city>() == "Tokyo"` |
-| Map lookup | `user.tags.get("tier") == std::optional<std::string>{"gold"}` |
+With an explicit sort budget, `rowBufferBudget(rows)` and `byteBufferBudget(bytes)` limit retained rows or the estimated retained data. These byte counts exclude allocator metadata, temporary allocations and returned results. Eligible ascending primary or exact secondary orderings can stream a limited result. Unbounded secondary ordering without an explicit budget uses sorting. `groupBy()` keeps groups in first-seen key order and rows in their source order; `groupReduce()` retains one accumulator per group. Integral `sum()` checks overflow.
 
-Nested fields require `template field<...>()` because the proxy expression is a dependent template call.
+## Distributed Execution Boundaries
 
-## Native Bytecode Rewrite
+Open a configured cluster engine through `AkkaraDB::fromEngine()`. For an unfiltered or fully bounded primary-key query, owners can return only keys for `primaryKeys()` or compute partial counts for `count()`. In partitioned Raft, an exact key can route to its owner. A rewritten ascending integral primary-key Top-K can use an ordered owner scan. An owner cap requires bounds that cover every filter. The coordinator merges ordered results and applies the global slice.
 
-With the `akkara-query` Clang plugin, typed entity lambdas can be rewritten to `akkaradb::query::bytecode::CompiledQueryDescriptor<T>`.
+The [distributed indexed-table API](/akkaradb-native/api/high-level/packed-table/#distributed-indexed-tables) also supports secondary equality and integral ranges. A fully covered equality can supply a key or compatible projection from the posting. A fully bounded count can be merged at the coordinator after the readiness marker and posting range are pinned at the same global read cut.
 
-```cpp
-auto adults = profiles.query([](const Profile& profile) {
-    return profile.age >= 18 && profile.name == "Alice";
-});
-```
-
-The generated descriptor stores bytecode, constants, field bindings, plan hints, and any owned captures. `PackedTable::query(descriptor)` creates a bytecode query view. When all referenced fields have raw readers, the view can evaluate the predicate directly against encoded row bytes; otherwise it decodes the entity and runs the same bytecode VM.
-
-`where()` can also be rewritten when it is bytecode-composable:
-
-```cpp
-auto view = profiles.query([](const Profile& profile) {
-    return profile.age >= 18;
-});
-
-auto bobby = view.where([](const Profile& profile) {
-    return profile.name == "Bobby";
-});
-```
-
-Direct chains such as `profiles.query(...).where(...)` and variables that hold a rewritten query view are both supported. Unsupported `where` lambdas are left as normal decoded predicate filters. Unsupported `query` lambdas may still be wrapped as a generated `HostCallBool` descriptor.
-
-## Practical Rules
-
-Use `[](auto row)` for the normal high-level expression DSL. Use `[](const Entity& row)` when the Clang plugin should rewrite the lambda into native bytecode.
-
-Register indexes immediately after opening a table. Add `indexed<&Field>()` for exact lookup, `IN`, negative membership, and numeric range predicates. Add `prefixIndexed<&Field>()` separately for hot `startsWith()` or simple `like("prefix%")` predicates.
-
-Keep map and nested-field predicates for expressiveness, but do not assume they are index-seeded unless a top-level indexed predicate is also present.
-
-## Advanced
-
-### Query Lambda Boundary
-
-The normal lambda passed to `query()` is called with a query proxy, not a real entity. It must return a query expression built from proxy fields and supported operators.
-
-```cpp
-auto adults = profiles.query([](auto profile) {
-    return profile.age >= 18 && profile.email.endsWith(".test"); // not a query DSL operator
-});
-```
-
-The lambda itself is ordinary C++ and can use local constants or helper functions. The boundary is the return value: it must be an expression type that the query API understands. Helpers are fine only when they return query expressions over proxy fields.
-
-The bytecode rewrite path has a different boundary. It receives a typed entity lambda and attempts to lower the returned C++ expression. Builtin comparisons, logical operators, arithmetic, supported string operations, captures, and visible static custom opcode registrations can be lowered. Unsupported row-dependent code falls back to a host call for `query(...)` and stays decoded for `where(...)`.
-
-### Index Planning
-
-The planner looks for registered indexes that can reduce the candidate set. The full expression is still evaluated before a row is returned, so an index plan changes scan cost, not query semantics.
-
-| Predicate | Plan |
-|---|---|
-| `field == literal` | Equality range over a normal field index. |
-| numeric `field >/>=/</<= literal` | Ordered range over a normal field index for arithmetic non-`bool` fields. |
-| `field.in(values)` | One equality range per convertible value, with candidate primary-key dedupe. |
-| `field != literal`, `notIn`, `isNotNull` | Full normal field-index scan plus expression filtering. |
-| `isNull` | Equality range for the encoded empty optional on a normal field index. |
-| `startsWith("prefix")` | Prefix-index range when `prefixIndexed<&Field>()` is registered; otherwise a full normal field-index scan if `indexed<&Field>()` is registered. |
-| `like("prefix%")` | Prefix-index range when the pattern is a simple trailing `%` prefix and `prefixIndexed<&Field>()` is registered; otherwise a full normal field-index scan if available. |
-| `like("exact")` | Equality range over a normal field index. |
-| `contains` | Full normal field-index scan plus expression filtering. |
-| `AND` | The planner evaluates both sides and chooses the higher-scoring usable index plan. |
-| `OR` | If both sides can produce index plans, the planner scans the union of their ranges and deduplicates candidate primary keys. If either side cannot be indexed, the query falls back to table scan. |
-
-When an `AND` expression contains multiple usable index plans, the planner uses a simple score to pick the candidate source.
-
-| Plan kind | Relative score |
-|---|---:|
-| Equality | 100 |
-| String prefix index | 95 |
-| `IN` equality ranges | 90 |
-| Optional `isNull` equality | 85 |
-| Ordered numeric range | 80 |
-| `OR` union | 70 |
-| Full field-index scan | 10 |
-
-These scores are heuristics, not a cost model based on table cardinality or index selectivity.
-
-### Literal Conversion
-
-Index ranges are built only when the literal can be converted to the field type.
-
-| Field/literal case | Behavior |
-|---|---|
-| `std::string` field with string-like literal | Converts through `std::string_view`. |
-| Arithmetic field with arithmetic literal | Converts if the value fits in the field type. Negative values do not convert to unsigned fields. |
-| Constructible or convertible field type | Uses construction or assignment conversion. |
-| Unconvertible literal | The predicate cannot seed that index plan. |
-| `IN` values | Each convertible value creates an equality range; unconvertible values are skipped. |
-
-The full query expression is still evaluated after loading candidates. Literal conversion only decides whether an index range can be produced.
-
-### LIKE Semantics
-
-`like()` supports SQL-style wildcard matching.
-
-| Pattern token | Meaning |
-|---|---|
-| `%` | Matches zero or more characters. |
-| `_` | Matches exactly one character. |
-| Any other character | Matches itself. |
-
-There is no documented escape syntax for treating `%` or `_` as literal wildcard characters.
-
-Only a simple trailing-percent pattern such as `like("abc%")` can use a prefix index. Patterns such as `like("%abc")`, `like("a_c%")`, `like("a%b%")`, or `like("abc_")` are still evaluated correctly, but they cannot use the prefix-index range optimization.
-
-### Bytecode Runtime Details
-
-The bytecode VM supports field loads, constants, comparisons, `!`, supported string predicates, user custom opcodes, host-call fallback, numeric `+`, `-`, `*`, `/`, `%`, and short-circuit `&&` / `||` through `JumpIfFalse` / `JumpIfTrue`.
-
-`BytecodeQueryView::where(descriptor)` composes the existing descriptor and the new descriptor with logical `AND`, producing one prepared bytecode program for the scan. Composed descriptors keep host-call and custom-opcode capture pointers per call or binding, so two independently captured descriptors can be combined without sharing one descriptor-wide capture pointer.
-
-User opcode ids are in `0x8000..0xFFFF`. `CustomOpcodeRegistry::registerOpcode(...)` rejects invalid or duplicate metadata, logs the rejection, and leaves the registry unchanged. Static lowering through `AKKARADB_QUERY_OPCODE(...)` works when the registration is visible earlier in the translation unit.
-
-Bytecode does not traverse `Ref<T>` as a local raw-row field. A predicate such as `post.author->name == "Alice"` crosses a table boundary. In `query(...)`, the plugin keeps normal C++ lazy resolution by emitting a `HostCallBool` descriptor. In `where(...)`, the predicate stays as a decoded filter unless it can be emitted as composable bytecode.
-
-### Planner Tradeoffs
-
-`AND` can safely use one indexed side because the remaining predicate is applied after loading each candidate row. `OR` needs both sides to be indexable; using only one side would miss rows that match the unindexed branch.
-
-An `OR` union plan is not always small. Branches such as `!=`, `notIn`, `isNotNull`, and `contains` may produce full field-index scans. The union plan remains correct, but it can still scan many index entries.
-
-Prefix indexes are separate from normal field indexes. They are string-like-field only, do not serve `findBy<&Field>()`, and do not replace normal field indexes for equality or numeric range planning. They add extra write/delete/update maintenance for the indexed string field.
-
-Indexes and prefix indexes are not backfilled over existing rows. Register them immediately after opening a table and before writing rows that should be visible through those indexes.
+Owners receive built-in query parameters such as bounds, key projection and a safe cap. C++ residual predicates and arbitrary field projections run at the coordinator. General partial aggregation, distributed ordering beyond ascending primary-key Top-K, owner-side JOIN and remote native module deployment are outside the current execution paths. See [Cluster Architecture](/akkaradb-native/api/low-level/architecture/cluster/) and [Ref and Join](/akkaradb-native/api/high-level/refs-joins/).

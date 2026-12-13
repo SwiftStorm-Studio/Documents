@@ -1,110 +1,83 @@
 ---
-title: Ref と Join
-description: 行 ID 参照、遅延解決、未保存参照の保存、型付き結合ビュー、クエリバイトコードとの境界。
+title: 参照と JOIN
+description: 安定した行参照、読み取り時点を共有する参照解決、ネイティブ JOIN。
 ---
 
-`Ref<T>` は高レベル API の参照型です。別のエンティティを安定した行 ID または主キーから解決するための情報を持ち、table binding を通して参照先を遅延読み込みできます。
+## 参照の結び付け
 
-## 参照 trait
-
-参照される型には `RefTraits<T>` が必要です。`AKKARADB_ENTITY` はこれを生成します。
+`Ref<T>` は主キーや安定した行 ID からエンティティを解決します。参照先の型は名前空間スコープで `AKKARADB_REF_ENTITY(Type, PrimaryKey)` に登録します。`bindRef()` でフィールドを参照先テーブルに結び付けるか、両方を同じ[スキーマ](/akkaradb-native/ja/api/high-level/schema/)で開きます。
 
 ```cpp
 struct Author {
     uint64_t id;
     std::string name;
 };
+AKKARADB_REF_ENTITY(Author, id);
 
-AKKARADB_ENTITY(Author, id, name);
-```
-
-## 参照を保存する
-
-```cpp
 struct Post {
     uint64_t id;
+    uint64_t authorId;
     akkaradb::Ref<Author> author;
     std::string title;
 };
 
-AKKARADB_ENTITY(Post, id, author, title);
-
+auto authors = db->table<&Author::id>("authors");
+auto posts = db->table<&Post::id>("posts");
+posts.bindRef<&Post::author>(authors);
 authors.put({1, "Alice"});
-posts.put({100, akkaradb::ref<Author>(1), "Hello"});
+posts.put({100, 1, akkaradb::ref<Author>(1), "Hello"});
+
+if (auto post = posts.get(100)) {
+    auto name = post->author->name;
+}
 ```
 
-table または schema が `Author` の binding を持っていれば、ref は必要になった時点で遅延解決できます。
+`authors.updatePrimaryKey(1, Author{10, "Alice Cooper"})` で主キーを変更しても、保存済みの ref は安定した行 ID をたどります。通常の `authorId` の値を更新するには、アプリケーションの処理や外部キーアクションが必要です。エンティティの値から作った ref は dirty なので、参照元を書き込む前に参照先の保存が発生することがあります。遅延解決には参照を結び付けたテーブルとエンジンが必要です。
 
-```cpp
-auto post = posts.get(100);
-auto name = post->author->name;
-```
+### 参照の状態
 
-## Join
-
-結合は走査と検索の上にある型付き読み取りビューです。
-
-```cpp
-auto rows = posts
-    .join<&Post::author>(authors)
-    .where([](const Post& post, const Author& author) {
-        return author.name == "Alice";
-    })
-    .toVector();
-```
-
-plain field 同士で join する場合は、左右両方の field を指定します。
-
-```cpp
-auto rows = posts.join<&PlainPost::authorId, &Author::id>(authors).toVector();
-```
-
-各結合行は左側の `Entry` と復号済みの右側エンティティを持ちます。`where()`、`first()`、`any()`、`count()`、`toVector()` は結合ビュー上で評価されます。
-
-## 実用上の目安
-
-owner row が primary key 変更後も同じ logical target を追跡してほしい場合は `Ref<T>` を使います。見えている key を保存して比較するだけなら plain foreign-key field の方が単純です。
-
-参照フィールドには `join<&RefField>(right)`、通常フィールドには `join<&LeftField, &RightField>(right)` を使います。参照関係が多い大規模な処理では、頻繁に使う経路を明示的なインデックスやアプリケーション層の実体化ビューとして設計する方が向いています。
-
-## 詳細
-
-### Ref の状態
-
-| 状態 | 意味 |
+| メソッドまたは状態 | 意味 |
 |---|---|
-| key known | `id()` が row-id lookup なしで返せます。 |
-| row id known | `rowId()` が返せるか、metadata から解決できます。 |
-| loaded | `operator->` と `operator*` で値へアクセスできます。 |
-| dirty | owner を保存する前に、参照先の値も保存する必要があります。 |
-| attached | 遅延解決に使う table binding が利用できます。 |
+| `id()` | 既知のキーを返すか、結び付けを通じて行 ID から解決します。 |
+| `rowId()`、`hasRowId()` | 必要に応じて行 ID を解決するか、参照がすでに行 ID を持つかを返します。 |
+| `loaded()` | 実体化した値をキャッシュしています。クエリ内で読み込み済みの参照はその値を保持します。 |
+| `dirty()` | 参照に渡した値がまだ結び付け先へ保存されていません。 |
+| `attached()` | キー、行 ID、値の検索に使える結び付けがあります。 |
 
-完全なエンティティから `Ref<T>` を作ると未保存状態になります。`PackedTable::put()` は所有エンティティを書き込む前に未保存の参照を保存します。
+## クエリ内の参照読み取り
 
-### 主キーの変更
-
-table は `pk2row` と `row2pk` metadata を維持するため、`Ref<T>` は primary key の変更を跨いでも安定します。
+行に結び付いた ref は、クエリの読み取り時点で行 ID の対応と参照先を解決します。検出結果と未検出結果は上限付きでキャッシュされます。別エンジンへの参照はそのスナップショット内では解決できません。参照先が見つからない場合はアクセス時に報告されます。`query::prefetchRefs(refs)` は同じ型の ref が連続する範囲を受け取り、行 ID と参照先キーを重複排除してキャッシュに読み込みます。ref 自体は未ロードのままです。
 
 ```cpp
-authors.updatePrimaryKey(1, Author{10, "Alice Cooper"});
+auto names = posts.query().select([](const Post& post) {
+    return akkaradb::query::refField<&Author::name>(post.author);
+}).toVector();
 ```
 
-見えている主キーが変わった後でも、既存の `Ref<Author>` は行 ID 経由で同じ論理エンティティを解決できます。
+`refField()` は値を所有するスカラー、列挙型、または文字列を返します。対応する BinPack レイアウトでは、クエリの読み取りコンテキスト内でエンコード済みの行からそのフィールドだけを読めます。他のレイアウトでは参照先をデコードします。参照の解決は別テーブルにまたがるため、同じ行のフィールドに対する境界抽出やインデックス計画の対象とは異なります。
 
-### 結合の実行形
+## JOIN
 
-| join 形式 | 実行の形 |
+```cpp
+auto titles = posts.joinOn<&Post::authorId, &Author::id>(
+    authors, [](const Post& post, const Author& author) {
+        return !post.title.empty() && author.name == "Alice";
+    }
+).select([](const Post& post, const Author& author) {
+    return std::pair{post.title, author.name};
+}).toVector();
+```
+
+両テーブルは同じエンジンに属している必要があり、クエリが終わるまで保持します。単体エンジンでは JOIN 全体が `GLOBAL_ATOMIC` の読み取りスナップショットを共有します。対応するクラスタでは、取得した範囲や点を読み取り専用 2PC で予約します。競合や期限切れはクエリのエラーになります。呼び出し側で別途開いたトランザクションの未確定書き込みは JOIN から見えません。
+
+| メソッド | 内容 |
 |---|---|
-| `join<&RefField>(right)` | 左 table scan と右 table の row-id lookup。 |
-| `join<&LeftField, &RightPk>(right)` | 左 table scan と右 table の primary-key lookup。 |
-| `join<&LeftField, &RightField>(right)` | 左 table scan と、matching field を探すための右 table scan。 |
+| `join(right, predicate)` | 内部結合。述語や後続のセレクターに左右のエンティティを渡します。 |
+| `joinOn<&L::field, &R::field>(right[, residual])` | 残余述語を追加できる内部等値結合。同型の整数・文字列キーでは、右の主キーやカバレッジを確認できる二次インデックスを利用できます。 |
+| `leftJoin(right, predicate)` | 一致しない左行も含めます。後続処理には右エンティティを optional で渡します。 |
+| `rightJoin(right, predicate)`、`fullJoin(right, predicate)` | 一致しない右行、または両側の行も含めます。第3引数で一致済み右キーのバイト予算を指定でき、既定は 8 MiB です。 |
+| `semiJoin(right, predicate)`、`antiJoin(right, predicate)` | 右に一致がある、またはない左行だけを返します。右側の最初の一致で探索を停止します。 |
 
-結合ヘルパーは Native の結合エンジン計画を作りません。テーブル走査と検索の上にあるビュー層のヘルパーです。
+一致行は左の主キー順で、同じ左行に対しては右の主キー順です。一致しない右行の末尾も右の主キー順になります。JOIN のフィルターと切り出しは呼び出し順に適用されます。対応する AOT 内部結合述語の先頭の等値はインデックスに利用できます。検索経路を使えない条件ではネストループで実行します。
 
-### クエリとバイトコードの境界
-
-`Ref<T>` の遅延解決は通常の C++ 動作です。`post.author->name == "Alice"` のような条件式は別テーブルへ境界をまたぐため、ローカルの生の行フィールド読み込みとして表現できません。
-
-Clang プラグインのバイトコード書き換え経路では、`Ref<T>` をまたぐ `PackedTable::query(lambda)` は所有する `HostCallBool` 記述子として出力されます。通常の遅延解決は保たれますが、その条件式は生の行を直接評価できません。
-
-`BytecodeQueryView::where(lambda)` では、`Ref<T>` をまたぐ条件は復号後フィルターとして残ります。`where` 記述子はバイトコードとして合成できる必要があるためです。明示的な `join(...).where([](const Left&, const Right&) { ... })` は既存の二つのエンティティを受け取る条件式の意味を保ち、ローカル行バイトコードには書き換えられません。
+`joinOn()` の第2引数に `akkaradb::query::JoinOptions{akkaradb::query::JoinAlgorithm::hash}` または `sortMerge` を指定すると、バッファー付き内部等値結合を選べます。この場合、残余述語は第3引数です。いずれも既定の保持バッファー予算は 8 MiB で、残余述語の評価順と後続処理の早期終了を保ちます。非対応のレイアウト、準備中の予算超過、クラスタ読み取りでは、同じ読み取り時点のネストループにフォールバックします。

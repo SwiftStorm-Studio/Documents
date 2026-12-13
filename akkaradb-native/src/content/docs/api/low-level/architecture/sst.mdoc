@@ -20,19 +20,19 @@ SST is not the durable history layer. Reads pass a snapshot sequence as a visibi
 | `SSTReader` | Opens one SST file, validates metadata, serves point lookups and scans, and caches decoded blocks. |
 | Manifest | Records SST seal, delete, blob-reference, compaction, and checkpoint state for recovery. |
 
-`AkkEngine` wires these parts together. Flush workers pass immutable MemTable records into `SSTManager::flush()`, while reads consult SST only after MemTable misses.
+`AkkEngine` wires these parts together. Flush workers pass immutable MemTable records into `SSTManager::flush()`, and reads select the newest visible sequence from retained MemTable and SST candidates.
 
 ## File Shape
 
-SST files use the v2 `AKS2` format. Each file is immutable after it is written and sealed.
+SST files use the v1 `AKS1` format. Each file is immutable after it is written and sealed.
 
 ```text
-[SSTFileHeaderV2:256]
-{ [SSTBlockHeaderV2:64][block payload][record offsets] }*
-[SSTBlockIndexEntryV2]*
+[SSTFileHeaderV1:256, includes metadata CRCs]
+{ [SSTBlockHeaderV1:64][block payload][record offsets] }*
+[SSTBlockIndexEntryV1:72]*
 [key arena]
-[SSTBloomHeaderV2][bloom bits]
-[SSTFooterV2:48]
+[SSTBloomHeaderV1:16][bloom bits]
+[SSTFooterV1:48]
 ```
 
 Records inside data blocks use `SSTHdr32` followed by key bytes and stored value bytes. Record flags distinguish normal values, tombstones, and Blob references.
@@ -44,6 +44,8 @@ Blocks may use prefix compression for keys and Zstd compression for block payloa
 The reader validates the file header, footer, declared byte ranges, block index, key arena, Bloom data, and CRC32C metadata before accepting a file. A corrupt or missing SST referenced by Manifest fails recovery rather than being interpreted as valid data.
 
 Each block carries its own CRC over the encoded payload and record-offset table. Decoded blocks are validated before they enter the block cache.
+
+Metadata CRCs for the block index, key arena, and Bloom filter are mandatory. Checked index values bound block sizes, record counts, and decompression buffers before allocation.
 
 ## Lookup Path
 
@@ -59,6 +61,8 @@ Point lookup starts at `SSTManager`, which searches the current published level 
 
 A tombstone is returned as a real record so `AkkEngine` can stop searching older SST state and report the key as missing.
 
+L0 ranges can overlap and flushes can complete out of sequence order. File IDs do not determine version precedence. The manager selects the largest retained sequence at or below the visibility bound, including versions that span multiple blocks. Readers share the manager's decoded-block cache budget, including readers kept by snapshots. Active block pins are outside that cache budget.
+
 ## Scan Path
 
 `SSTManager::scanIter()` opens iterators over the current SST set and merges them by key. Newer records win over older records for the same key, and tombstones suppress older values.
@@ -67,31 +71,24 @@ Scans use the same half-open range convention as `AkkEngine`: `[startKey, endKey
 
 ## Flush Lifecycle
 
-Flush creates a level-0 SST:
+1. SSTManager writes sorted input to one or more L0 files. Retained versions of one key stay in the same output. `targetFileSize` budgets aligned, uncompressed record bytes.
+2. It syncs each temporary file, renames it to the final path, and validates it through an SST reader. Blob-reference metadata is staged before publication when applicable.
+3. It syncs an `SST_SEAL` for a single output or a `COMPACTION_COMMIT` with empty inputs for a split flush. All outputs enter the read view together.
+4. The engine unpublishes the persisted MemTable generations. The recovery checkpoint is limited by the contiguous completed prefix and unflushed generations across all shards. A durable checkpoint allows covered WAL segments to be retired.
 
-1. `SSTManager::flush()` receives sorted immutable MemTable records.
-2. `SSTWriter` writes a temporary file under `sstDir`.
-3. The temporary file is durably renamed to the final SST path.
-4. The new file is reopened through `SSTReader`.
-5. Manifest records blob references, the SST seal event, and the flush checkpoint when Manifest is enabled.
-6. The live level snapshot is published for readers.
-7. Compaction is requested when the level layout exceeds configured thresholds.
-
-The temporary-file and rename flow keeps partially written files out of the live SST set.
+Recovery keeps the prior live file set after failure before publication. When publication is uncertain, it resolves the outcome by replaying the catalog with the files still in place.
 
 ## Compaction
 
-Compaction moves records from a source level into the next level. It merges selected input files, keeps the newest retained record for each key, and writes one or more output SST files bounded by `targetFileSize`.
+Compaction merges input files and commits their replacement outputs together. In `COMMIT_ORDER` mode it samples the published frontier, then retains the newest record at or below it plus every newer version. A later compaction can discard versions once the frontier advances. Bottom-level tombstones remain to suppress older writes that flush late.
 
-When compaction reaches the last configured level, tombstones can be dropped because no older level exists below them. For other levels, tombstones remain available to suppress older records.
-
-Manifest records compaction start and commit when available. After commit, `SSTManager` publishes the new level layout and removes compacted input files. Background compaction failures are recorded in stats and are rethrown through engine operation boundaries.
+L0 compaction selects L1 files whose ranges intersect the input ranges. Publication uses an atomic catalog commit. Old files remain available until their final reader or snapshot releases them. Background compaction failures surface in later flushes and stats.
 
 ## Recovery
 
-During recovery, `SSTManager` rebuilds the level layout from Manifest when Manifest is available. It opens and validates every referenced SST file. Files present in `sstDir` but not live in Manifest are treated as orphans.
+Recovery opens and validates the SSTs in the live catalog. A missing or corrupt live SST rejects the open. Unpublished outputs can be reclaimed after validation.
 
-Without Manifest, recovery falls back to discovering SST files in `sstDir` and reading their embedded level and sequence metadata.
+With the engine Manifest disabled, SSTManager uses a synchronous private catalog at `sstDir/sst-state.akmf`. `sst-catalog.akid` binds the SST directory to its catalog identity. Preserve the binding and catalog with the SST files and expect an open with a mismatched catalog to fail. The OS lock at `.sst.lock` serializes ownership of the SST directory.
 
 ## Options And Stats
 
@@ -120,6 +117,6 @@ Keep these constraints explicit:
 - SST stores the current-state set retained by flush and compaction.
 - SST snapshot filtering is an upper bound over retained records, not a durable historical-read guarantee.
 - VersionLog owns persistent history, point-in-time reads, and rollback.
-- Manifest owns durable SST lifecycle state when enabled.
+- The external Manifest or the private SST catalog owns durable SST lifecycle state.
 - Blob-backed SST records still require Blob storage to materialize the logical value.
 - Direct SST APIs are engine internals; application-facing reads and writes should go through `AkkEngine`.

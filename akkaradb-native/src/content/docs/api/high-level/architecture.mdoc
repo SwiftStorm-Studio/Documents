@@ -12,7 +12,7 @@ The native high-level API is a header-driven C++ layer over `AkkEngine`. It does
 | `AkkaraDB` | Owns an `engine::AkkEngine` and exposes `table<&T::id>()` plus schema registration. |
 | `PackedTable<PrimaryKeyPtr>` | Converts typed operations into engine keys, values, scans, and metadata writes. |
 | `BinPack` | Encodes and decodes primary keys, entities, index values, refs, optional values, maps, and nested structs. |
-| `AKKARADB_ENTITY` | Registers `RefTraits` and query proxy fields for a C++ struct. |
+| `AKKARADB_REF_ENTITY` | Declares `RefTraits` for a C++ aggregate and its primary key. |
 | `Ref<T>` | Stores a key, row id, or loaded entity and resolves through table bindings. |
 | `Schema` | Registers table holders and installs hook-based foreign-key actions. |
 
@@ -62,22 +62,9 @@ Index field encoding follows the same idea for ordered field types: integral val
 
 ## Write Path
 
-`put(entity)` performs several steps around the underlying engine write:
+`put(entity)` builds the key from the table prefix and primary-key member. When required it loads the old row, applies update hooks and immutable-field checks to the replacement, resolves or flushes bound references, and validates foreign keys. BinPack serializes the replacement entity for the engine write.
 
-1. Reset temporary arena-backed buffers.
-2. Extract the primary key from `entity.*PrimaryKeyPtr`.
-3. Build the table row key.
-4. Load the previous entity when hooks or indexes need it.
-5. Run update hooks and immutable-field checks for replacements.
-6. Attach and flush dirty `Ref<T>` fields.
-7. Validate registered foreign keys.
-8. Encode the entity with BinPack.
-9. Write the key/value through `AkkEngine`.
-10. Allocate or reuse a stable row id.
-11. Update row-id metadata.
-12. Rebuild secondary index entries.
-
-These are multiple engine operations around one logical table write. The high-level API does not add a multi-row transaction manager above `AkkEngine`.
+Eligible standalone inserts group the row, index postings, and stable row-ID mappings. Eligible updates, moves and deletes with advanced indexes use a transaction for the corresponding write set. Other paths maintain those records with ordinary engine operations. Distributed indexed tables publish their row and metadata through the cluster transaction path. See [Consistency Boundary](#consistency-boundary) for the scope of these guarantees.
 
 ## Read Path
 
@@ -93,59 +80,27 @@ After decode, the table attaches ref bindings and seals immutable fields. That m
 
 ## Secondary Indexes
 
-`index<&Field>()` registers an `IndexDef` for a field and returns an `Index<FieldPtr>` object.
+Single-field, prefix, composite, and collection-element indexes store an encoded search value with the primary key. `index<&Field>()` gives a handle for explicit equality lookup. `indexed<...>()`, `prefixIndexed<...>()`, and `collectionIndexed<...>()` register the access structures used by typed queries.
 
-Index entries store enough information to find candidate primary-key bytes. `Index::find(value)` scans the index prefix for the encoded field value, extracts primary-key bytes from the index key, then loads the current entity by primary key.
-
-| Operation | Index maintenance |
-|---|---|
-| `put()` insert | Writes index entries after the entity is written. |
-| `put()` replacement | Removes old index entries before writing new ones. |
-| `remove()` | Removes old index entries before deleting row metadata. |
-| `updatePrimaryKey()` | Writes new index entries and removes old primary-key entries. |
-
-The API does not backfill indexes automatically. Index registration affects future writes unless the application rewrites existing rows.
+Maintain the same registrations on the table handles that write the data. Registering an index checks coverage when needed and leaves existing rows unchanged. Automatic selection requires current coverage. An explicit lookup can still read existing postings, so a partially covered index can omit older rows. Distributed indexed tables have separate physical namespaces, a persisted readiness marker, and coordinated posting maintenance.
 
 ## Query Model
 
-The default C++ query API builds expression types through overloaded operators and field proxy objects.
+A table view evaluates const-callable C++ predicates. Its optional Clang rewriter emits native C++ evaluators with lazy BinPack readers and safe index hints. Both decoded and rewritten paths use the original C++ predicate semantics.
 
 ```cpp
-profiles.query([](auto profile) {
-    return profile.email == "a@example.test" && profile.age >= 18;
+auto matches = profiles.query([](const Profile& profile) {
+    return profile.email.starts_with("a@") && profile.age >= 18;
 });
 ```
 
-`AKKARADB_QUERYABLE` creates an `akkaradbQueryProxy()` overload for the entity. `query()` calls the predicate with that proxy and stores the resulting expression tree in `QueryView`.
-
-Native builds may also run the optional `akkara-query` Clang plugin. Supported typed lambdas are rewritten to `CompiledQueryDescriptor<T>` bytecode descriptors. A bytecode query view evaluates directly against row bytes when all fields have raw readers, and otherwise decodes the entity and runs the same VM.
-
-Supported expression families include:
-
-| Expression | Internal shape |
-|---|---|
-| `==`, `!=`, `<`, `<=`, `>`, `>=` | `Compare<Op, L, R>` |
-| `&&`, `||`, `!` | Logical expression types. |
-| `in`, `notIn` | List membership comparisons. |
-| `startsWith`, `contains`, `like` | String-oriented comparisons. |
-| `isNull`, `isNotNull` | Optional/null checks. |
-| `field<&Nested::x>()` | Nested field path. |
-| `get(key)` / `mapGet(key)` | Map lookup expression. |
+On each candidate, the runtime shares the cached fields, optional decoded entity, and reference resolution context across the filters. The view and its traversals borrow the table handle. `select()` and streaming reductions can defer entity materialization when a rewritten selector only reads covered fields.
 
 ## Query Planning
 
-`QueryView::begin()` asks `PackedTable` to build a `QueryPlan`. The plan chooses between:
+The planner can compare table, primary, secondary, prefix, composite and collection paths, including index unions and intersections. It can use sampled statistics such as encoded row size, index cardinality and candidate overlap. A candidate plan carries bounds, the predicate mode, the read-cut requirements and buffer limits. `explain()` shows its planned access; `explainAnalyze()` executes it and shows actual access and fallback.
 
-| Source | Behavior |
-|---|---|
-| `TABLE` | Scan the table key range and evaluate the expression for each row. |
-| `INDEX` | Scan one or more index ranges, load candidate rows by primary key, deduplicate when needed, then evaluate the full expression. |
-
-The planner can use registered indexes for suitable predicates. The returned rows are still filtered by the complete expression, so an index narrows the candidate set without changing query semantics.
-
-The planner recursively searches `AND` expressions, scores usable indexed predicates, and chooses the stronger candidate source. It can create equality ranges, ordered numeric ranges, multiple `IN` ranges, null ranges for optional fields, prefix-index ranges for `startsWith` and simple `like("prefix%")`, or a full field-index scan for predicates such as `!=`, `notIn`, `isNotNull`, and `contains`. For `OR`, both sides must be indexable; when they are, the plan scans the union of their index ranges and deduplicates candidate primary keys. If either side of an `OR` is not indexable, the planner falls back to a table scan to avoid missing rows.
-
-Bytecode `where` descriptors are composed into the existing descriptor with logical `AND`. Composed descriptors keep host-call and custom-opcode capture pointers per call or binding, so independently captured descriptors can be combined without forcing one shared capture pointer.
+At execution, the reader checks index coverage and takes a common read cut for the index and its rows. An index can satisfy a covering key, count or compatible projection terminal when the entire relevant predicate is accounted for by its bounds. In other cases the full predicate filters candidates. A key-buffer limit can trigger a table scan at the same read cut. Read-cut and pushdown rules are described in [Query](/akkaradb-native/api/high-level/query/).
 
 ## Row-Id Metadata
 
@@ -175,17 +130,9 @@ When a table decodes an entity, it attaches ref bindings. When a table writes an
 
 ## Joins
 
-Join helpers are typed read views, not a native join engine.
+A native JOIN is a pipeline that reads two tables from the same engine. `join()` evaluates an inner predicate, `joinOn()` declares an equality join, and outer, semi and anti forms have their own output shapes. A covered right-side index can accelerate compatible equality keys. `JoinOptions` can request a buffered hash or sort-merge strategy on eligible standalone reads.
 
-| Join form | Execution shape |
-|---|---|
-| `join<&RefField>(right)` | Scans the left table and resolves refs through right-table row-id lookup. |
-| `join<&LeftField, &RightPk>(right)` | Scans left and performs right primary-key lookups. |
-| `join<&LeftField, &RightField>(right)` | Scans left and scans right for matching fields. |
-
-Each join row contains the left `Entry` and the decoded right entity. `where()`, `first()`, `any()`, `count()`, and `toVector()` are evaluated in the view.
-
-Query bytecode does not traverse `Ref<T>` as a local row field. A predicate that crosses a ref uses normal C++ lazy resolution through host-call fallback in `query(...)`, remains a decoded filter in `where(...)`, or should be expressed through an explicit `join(...).where(...)` when both entities are part of the predicate.
+JOIN inputs and row-bound `Ref<T>` reads use the execution's common read context. Local JOIN uses an atomic snapshot; supported cluster JOIN reserves the discovered ranges and points through read-only 2PC. See [Ref and Join](/akkaradb-native/api/high-level/refs-joins/) for ordering, buffer limits and lifetime rules.
 
 ## Schema Hooks
 
@@ -199,15 +146,15 @@ Query bytecode does not traverse `Ref<T>` as a local row field. A predicate that
 | Target `remove()` | Apply `Restrict`, `Cascade`, or `SetNull`. |
 | Target primary-key update | Apply `Restrict`, `Cascade`, or `SetNull` for key movement. |
 
-Foreign-key actions scan source tables to find referencing rows. For large tables, use an explicit index or application-level lookup structure when reference checks need to be fast.
+Foreign-key actions scan source tables to find referencing rows. Additional source indexes do not change that traversal.
 
 Target existence checks are more precise than the action scans: when a foreign key points at a non-primary target field, the target table registers an index for that field and uses indexed lookup for validation. Source-side delete/update actions still walk the source table and compare fields. For `Ref<T>` source fields, target lookup is row-id based and update actions are skipped because the row id remains stable across primary-key changes.
 
 ## Consistency Boundary
 
-The high-level API is intentionally thin over the engine. A single `PackedTable` operation may write the entity, row-id metadata, and index keys. Schema actions may write multiple rows. Joins may observe current state through scans and lookups.
+One typed mutation may touch the row, stable row-ID metadata, and index keys. Supported standalone inserts group related writes. Advanced index updates, moves and deletes group their related writes when eligible. Distributed indexed-table mutations use a cluster transaction for the row, postings and row-ID updates. Other mutation routes follow the underlying engine's guarantees and maintain coverage validity separately.
 
-For invariants that require all-or-nothing multi-row behavior, design an explicit coordination layer above the table API or keep the invariant inside one stored value.
+Application hooks and cascading foreign-key actions can perform additional operations. Their side effects are outside a general multi-row atomicity guarantee for the typed API. Keep the typed handle's use and index registration coordinated with other writers.
 
 ## Backup And Migration
 

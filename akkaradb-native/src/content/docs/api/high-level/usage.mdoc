@@ -21,8 +21,6 @@ struct User {
     uint32_t age;
 };
 
-AKKARADB_ENTITY(User, id, name, age);
-
 int main() {
     auto db = akkaradb::AkkaraDB::open("data/app", akkaradb::StartupMode::NORMAL);
     auto users = db->table<&User::id>("users");
@@ -42,16 +40,16 @@ int main() {
 |---|---|
 | `ULTRA_FAST` | Smoke tests, benchmarks, short-lived local experiments. Disables WAL, SST, blob, manifest, and VersionLog, disables forced flush/sync on close, and uses a large memtable threshold. |
 | `FAST` | Fast startup where full durable defaults are not required. Uses async WAL sync, disables VersionLog, promotes SST reads, and uses a larger memtable threshold. |
-| `NORMAL` | General embedded use. Uses async WAL sync with the default component set. |
+| `NORMAL` | General embedded use. Uses async WAL sync with the default component set and leaves VersionLog opt-in. |
 | `DURABLE` | Use when durability should be favored over startup/write speed. Uses sync WAL and enables VersionLog. |
 
 The exact low-level option mapping belongs to the engine layer. Treat the mode as a profile and use `AkkaraDB::Options::overrides` when you need explicit control.
 
-`AkkaraDB::Options::overrides` currently exposes overrides for the per-shard memtable threshold, VersionLog, SST codec, blob codec, blob threshold, SST read promotion, Bloom filter bits per key, and max L0 SST files. `Options::api` forwards API server backend, port, transport, TLS/PSK, HTTP, TCP, and gRPC limits to the underlying engine options.
+`AkkaraDB::Options::overrides` exposes selected MemTable, VersionLog, SST and blob settings. `Options::api` configures the optional API server. Open an `AkkEngine` with explicit engine options and transfer it to `AkkaraDB::fromEngine()` for full control over durability, cluster settings and engine components.
 
 ## Define An Entity
 
-`PackedTable` is parameterized by a member pointer to the primary-key field.
+Give the aggregate a primary-key member and open the table with its member pointer.
 
 ```cpp
 struct Profile {
@@ -61,38 +59,14 @@ struct Profile {
     uint32_t age;
 };
 
-AKKARADB_ENTITY(Profile, id, email, name, age);
-
 auto profiles = db->table<&Profile::id>("profiles");
 ```
 
-`AKKARADB_ENTITY(Type, PrimaryKey, ...)` does two things:
-
-| Generated metadata | Purpose |
-|---|---|
-| `RefTraits<Type>` | Lets `Ref<Type>`, schema registration, and row-id references know the primary key. |
-| Query proxy fields | Lets `table.query([](auto row) { ... })` expose named fields. |
-
-If you only need query fields and not `Ref<T>` traits, use `AKKARADB_QUERYABLE(Type, ...)`.
+The member pointer determines the entity type and primary key. For the stored value layout, see [BinPack And Compatibility](/akkaradb-native/api/high-level/binpack/).
 
 ### BinPack Supported Shapes
 
-Entities are encoded with BinPack. For aggregate structs, fields are encoded in declaration order through Boost.PFR, so storage compatibility depends on field order and type layout.
-
-| Shape | Notes |
-|---|---|
-| `bool`, signed/unsigned integers, `float`, `double` | Built-in adapters. |
-| `enum` | Encoded through the underlying integer type. |
-| `std::string`, `std::string_view` | `string_view` is write-only in the adapter; stored values decode as owning strings where used. |
-| `std::vector<T>`, `std::vector<uint8_t>`, `std::array<T, N>` | Elements must also have adapters. |
-| `std::map<K, V>`, `std::unordered_map<K, V>` | Keys and values must have adapters. |
-| `std::optional<T>` | Encodes a presence byte and then the value when present. |
-| `std::pair<A, B>`, `std::tuple<Ts...>` | Encodes elements in order. |
-| aggregate structs | Trivially copyable aggregates use a memcpy fast path; other aggregates are field-by-field. |
-| `akkaradb::Ref<T>` | Encodes the referenced row id. |
-| `akkaradb::Immutable<T>` | Encodes the wrapped value and returns sealed values on decode. |
-
-Changing field order, field type, or table name after data exists should be treated as a storage migration.
+Builtin adapters cover fixed-width scalar values, owning strings, vectors, arrays, maps, optionals, pairs, tuples, refs and immutable fields. The default struct adapter writes a field offset table in declaration order. See [BinPack And Compatibility](/akkaradb-native/api/high-level/binpack/) for the value layout and migration rules.
 
 ## Basic Operations
 
@@ -139,7 +113,7 @@ profiles.upsert(1, [](Profile& profile) {
 });
 ```
 
-The table sets `entity.*PrimaryKeyPtr = pk` before the callback. The callback should keep that primary key stable; use `updatePrimaryKey()` when the primary key itself must change.
+The table sets `entity.*PrimaryKeyPtr = pk` before invoking the callback, then passes the resulting entity to `put()`. Preserve the key in the callback. Use `updatePrimaryKey()` to move a stored row to a different key. Synchronize callers that rely on an atomic read-modify-write across the callback.
 
 ## Update The Primary Key
 
@@ -201,7 +175,7 @@ profiles.indexed<&Profile::email>()
         .indexed<&Profile::name>();
 ```
 
-Use `prefixIndexed<&Field>()` separately for string prefix search. It is string-like-field only, does not serve `findBy<&Field>()`, and is useful for hot `startsWith()` predicates and simple trailing-percent `like("prefix%")` patterns.
+Use `prefixIndexed<&Field>()` separately for string prefix search. It is a separate string-prefix structure. It can speed up an eligible rewritten `std::string::starts_with()` predicate. `findBy<&Field>()` uses the ordinary single-field index.
 
 ```cpp
 profiles.prefixIndexed<&Profile::email>();
@@ -213,98 +187,44 @@ profiles.prefixIndexed<&Profile::email>();
 auto bob = profiles.findBy<&Profile::email>("b@example.test");
 ```
 
-Indexes are maintained when `put()`, `remove()`, or `updatePrimaryKey()` modifies an indexed row. Register indexes before writing rows that should be findable through that index; the current API does not automatically backfill an index over existing rows.
+Register the same indexes on every writer handle before populating the table. Registration does not backfill existing rows. See [PackedTable](/akkaradb-native/api/high-level/packed-table/) for composite, collection and distributed indexes.
 
 ## Query
 
-The default C++ query API builds typed expression objects at compile time through proxy fields. Native builds can also run the optional `akkara-query` Clang plugin, which rewrites supported typed entity lambdas into bytecode descriptors.
+Use ordinary, const-callable C++ predicates. Register any index before writing the data you want it to cover.
 
 ```cpp
-auto adults = profiles
-    .query([](auto profile) {
-        return profile.age >= 18;
-    })
-    .limit(10)
-    .toVector();
+profiles.indexed<&Profile::age>();
+auto adults = profiles.query([](const Profile& profile) {
+    return profile.age >= 18;
+}).where([](const Profile& profile) {
+    return profile.email.ends_with(".test");
+});
 
-auto alice = profiles
-    .query([](auto profile) {
-        return profile.email == "alice@example.test";
-    })
-    .first();
+auto firstTen = adults.limit(10).toVector();
+auto plan = adults.explain();
 ```
 
-The query proxy is generated by `AKKARADB_ENTITY` or `AKKARADB_QUERYABLE`. Supported operators include equality, inequality, comparisons, logical `&&` / `||`, `in`, `notIn`, `startsWith`, `contains`, `like`, null checks, nested fields, and map lookups.
-
-Use `[](auto row)` for the normal proxy DSL. Use `[](const Entity& row)` when the Clang plugin should attempt native bytecode rewrite.
-
-### Query View Methods
-
-| Method | Notes |
-|---|---|
-| `where(fn)` | Adds another predicate with logical `AND`. |
-| `limit(n)` | Stops after `n` matched rows. |
-| `first()` | Returns `std::optional<Entry>`. |
-| `any()` | Returns whether at least one row matches. |
-| `count()` | Counts matching rows. |
-| `toVector()` | Materializes matching entries. |
-
-Query result order is not a stable API contract. Sort materialized results in application code when order matters.
-
-### Indexed Planning
-
-The planner looks for a usable predicate on a registered index. The full expression is still evaluated before a row is returned, so the index only narrows the candidate set.
-
-```cpp
-auto result = profiles.query([](auto profile) {
-    return profile.email == "b@example.test" && profile.age >= 18;
-}).first();
-```
-
-In this example, an `email` index can seed the scan, and `age >= 18` is applied as the remaining filter.
-
-| Predicate shape | Indexed plan behavior |
-|---|---|
-| `field == literal` | Equality range over the field index. |
-| `field != literal` | Full field-index scan, then expression filtering. |
-| numeric `field >/>=/</<= literal` | Ordered index range for arithmetic non-`bool` fields. |
-| `field.in(values)` | One equality range per value, with candidate primary-key dedupe. |
-| `field.notIn(values)` | Full field-index scan, then expression filtering. |
-| optional `field.isNull()` | Equality range for the encoded empty optional. |
-| optional `field.isNotNull()` | Full field-index scan, then expression filtering. |
-| string `startsWith` | Prefix-index range when `prefixIndexed<&Field>()` is registered; otherwise a full field-index scan if a normal index exists. |
-| string `contains` | Full field-index scan, then expression filtering. |
-| string `like("exact")` | Equality range. |
-| string `like("prefix%")` | Prefix-index range for simple prefix patterns when `prefixIndexed<&Field>()` is registered; otherwise a full field-index scan if a normal index exists. |
-| predicates under `&&` | The planner scores usable indexed sides and chooses the stronger candidate source. |
-| predicates under `||` | If both sides are indexable, the planner scans the union of their index ranges and deduplicates candidate primary keys. If either side is not indexable, it falls back to table scan. |
-| nested fields, map lookups | Correctly evaluated, but not currently index-seeded by themselves. |
-
-See [Query](/akkaradb-native/api/high-level/query/) for planner priority, literal conversion rules, `like()` wildcard semantics, native bytecode rewrite, and query lambda boundaries.
+Each traversal is lazy and takes its own read cut. The table view returns encoded primary-key order unless you specify an order such as `orderBy()`. A normal build evaluates the decoded entity. The optional Clang plugin can rewrite supported predicates and select expressions into native C++ evaluators that read the required BinPack fields on demand. See [Query](/akkaradb-native/api/high-level/query/) for the available pipeline methods, planner diagnostics and distributed paths.
 
 ## Optional, Nested, And Map Fields
 
-The query proxy supports optional fields, nested struct fields, and map lookups.
+Optional, nested and map fields use normal C++ operations. For a row type with these members:
 
 ```cpp
-auto unnamed = users.query([](auto user) {
-    return user.nickname.isNull();
-}).toVector();
-
-auto tokyo = users.query([](auto user) {
-    return user.address.template field<&Address::city>() == "Tokyo";
-}).toVector();
-
-auto gold = users.query([](auto user) {
-    return user.tags.get("tier") == std::optional<std::string>{"gold"};
-}).toVector();
+auto matches = users.query([](const auto& user) {
+    const auto tier = user.tags.find("tier");
+    return !user.nickname.has_value() &&
+           user.address.city == "Tokyo" &&
+           tier != user.tags.end() && tier->second == "gold";
+});
 ```
 
-Nested fields use `template field<&Nested::field>()` because the expression is a dependent template call.
+The regular decoded predicate supports all of these operations. A rewrite build can use eligible lazy reads depending on the field layouts and the recognized operations. Index access depends on a supported bound and a registered, covered index.
 
 ## Immutable Fields
 
-Wrap a field in `akkaradb::Immutable<T>` when a value may be set at creation time but should not change after it has been persisted.
+Use `akkaradb::Immutable<T>` for a field whose stored value cannot be changed by replacing an existing row. Rows read back from the table contain sealed values.
 
 ```cpp
 struct Account {
@@ -312,11 +232,9 @@ struct Account {
     akkaradb::Immutable<std::string> handle;
     uint32_t age;
 };
-
-AKKARADB_ENTITY(Account, id, handle, age);
 ```
 
-`put()` seals immutable fields after loading or writing. A later replacement that changes a sealed immutable field throws. Primary-key fields cannot use `Immutable<T>`.
+Attempting to change a sealed value fails. Primary-key fields cannot use `Immutable<T>`.
 
 ## Update Hooks
 
@@ -334,89 +252,38 @@ Handlers can observe the old entity and mutate the new entity before it is encod
 
 ## References
 
-`Ref<T>` represents another entity through either a primary key, row id, or loaded value. Once attached to a table binding, it can resolve lazily.
-
-```cpp
-struct Author {
-    uint64_t id;
-    std::string name;
-};
-
-AKKARADB_ENTITY(Author, id, name);
-
-struct Post {
-    uint64_t id;
-    akkaradb::Ref<Author> author;
-    std::string title;
-};
-
-AKKARADB_ENTITY(Post, id, author, title);
-
-authors.put({1, "Alice"});
-posts.put({100, akkaradb::ref<Author>(1), "Hello"});
-
-auto post = posts.get(100);
-auto authorName = post->author->name;
-```
-
-When a `Ref<T>` is created from a full entity, the referenced entity is considered dirty. `PackedTable::put()` flushes dirty refs before writing the owner entity.
+Declare `AKKARADB_REF_ENTITY(Author, id)` after defining the target type, and bind a `Ref<Author>` field with `posts.bindRef<&Post::author>(authors)` or through a schema. A persisted ref resolves the current primary key through the target's stable row ID. [Ref And Join](/akkaradb-native/api/high-level/refs-joins/) contains the complete reference and lazy-read examples.
 
 ## Joins
 
-Joins are typed views over scans and lookups.
+Two typed tables from the same engine can be joined with a native predicate or a declared equality. This example assumes a plain `authorId` on a post:
 
 ```cpp
-auto joined = posts
-    .join<&Post::author>(authors)
+auto joined = posts.joinOn<&Post::authorId, &Author::id>(authors)
     .where([](const Post& post, const Author& author) {
-        return author.name == "Alice";
+        return !post.title.empty() && author.name == "Alice";
     })
     .toVector();
 ```
 
-For plain fields, provide both member pointers.
-
-```cpp
-auto joined = posts.join<&Post::authorId, &Author::id>(authors).toVector();
-```
-
-If the right field is the right table's primary key, the join uses primary-key lookups. Otherwise it scans the right table for each left row.
+An equality can use the right primary key or a covered secondary index. See [Ref And Join](/akkaradb-native/api/high-level/refs-joins/) for outer, semi and anti joins, buffered algorithms and snapshot semantics.
 
 ## Schema And Foreign Keys
 
-`AkkaraDB::Schema` registers typed tables and installs hook-based foreign-key behavior.
+Declare reference traits for both `Author` and `Post` before using this setup. The following schema validates references and cascades an author deletion to referencing posts.
 
 ```cpp
 auto schema = db->schema()
     .table<&Author::id>("authors")
     .table<&Post::id>("posts")
-    .foreignKey<&Post::author>({akkaradb::OnDelete::Cascade}, {akkaradb::OnUpdate::Cascade})
+    .foreignKey<&Post::author>({akkaradb::OnDelete::Cascade})
     .open();
 
 auto& authors = schema.table<Author>();
 auto& posts = schema.table<Post>();
 ```
 
-For a plain field relation, provide the source field and target field.
-
-```cpp
-schema.foreignKey<&PlainPost::authorId, &Author::id>(
-    {akkaradb::OnDelete::Restrict},
-    {akkaradb::OnUpdate::Cascade}
-);
-```
-
-### Foreign-Key Actions
-
-| Action | Delete behavior | Primary-key update behavior |
-|---|---|---|
-| `Restrict` | Rejects deleting a referenced target. | Rejects moving a referenced target key. |
-| `Cascade` | Removes source rows that reference the target. | Rewrites source fields to the new target key. |
-| `SetNull` | Sets nullable source fields to `std::nullopt`. | Sets nullable source fields to `std::nullopt`. |
-
-Only one action can be selected for delete and one for update. `SetNull` requires a nullable source field. Foreign keys are implemented by table hooks and scans, not by a native constraint subsystem.
-
-When the target field is not the target table primary key, `foreignKey<FieldPtr, TargetFieldPtr>()` registers an index on the target field so existence checks can use indexed lookup. Delete and update actions still scan the source table to find referencing rows. For `Ref<T>` fields, delete actions require the target primary key; update actions on refs are effectively skipped because refs follow row ids.
+Use `foreignKey<&Source::field, &Target::field>()` for a plain field relation. [Schema And Foreign Keys](/akkaradb-native/api/high-level/schema/) covers optional fields, action examples and the consistency boundary.
 
 ## VersionLog Bridge
 
@@ -443,7 +310,7 @@ This C++ high-level header currently exposes current-row CRUD, row-id lookup, sc
 For a first C++ embedding:
 
 1. Define plain structs with stable primary-key fields.
-2. Add `AKKARADB_ENTITY` beside each persisted struct.
+2. Add `AKKARADB_REF_ENTITY(Type, PrimaryKey)` beside a type that needs reference or schema foreign-key traits.
 3. Open one `AkkaraDB` per data directory.
 4. Register indexes immediately after opening a table.
 5. Use `query()` for typed filtering and `findBy()` for indexed equality lookup.
